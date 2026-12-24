@@ -353,6 +353,35 @@ pub struct RoleRoute {
     pub api_key_env: Option<String>,
 }
 
+/// Client-side per-role model router (zero server-side router dependency).
+#[derive(Debug, Clone, Default, Eq, PartialEq, Deserialize, Serialize)]
+pub struct RoleRouter {
+    #[serde(default)]
+    pub main: Option<RoleRoute>,
+    #[serde(default)]
+    pub worker: Option<RoleRoute>,
+    #[serde(default)]
+    pub critic: Option<RoleRoute>,
+    #[serde(default)]
+    pub compact: Option<RoleRoute>,
+    #[serde(default)]
+    pub title: Option<RoleRoute>,
+}
+
+impl RoleRouter {
+    /// Resolve `role` deterministically: explicit role override, else `main`.
+    pub fn resolve(&self, role: ModelRole) -> Option<&RoleRoute> {
+        let specific = match role {
+            ModelRole::Main => self.main.as_ref(),
+            ModelRole::Worker => self.worker.as_ref(),
+            ModelRole::Critic => self.critic.as_ref(),
+            ModelRole::Compact => self.compact.as_ref(),
+            ModelRole::Title => self.title.as_ref(),
+        };
+        specific.or(self.main.as_ref())
+    }
+}
+
 /// Parse all entries from a `providers.json` document (multi-provider registry).
 pub fn parse_all_providers(text: &str) -> anyhow::Result<Vec<Provider>> {
     let file: ProvidersFile = serde_json::from_str(text)?;
@@ -788,5 +817,27 @@ mod tests {
             .mount(&server)
             .await;
         assert_eq!(provider_for(&server).quota("key").await, Quota::default());
+    }
+
+    #[test]
+    fn role_router_falls_back_to_main() {
+        let main = RoleRoute {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "qwen3-coder-30b".into(),
+            api_key_env: None,
+        };
+        let worker = RoleRoute {
+            base_url: "http://127.0.0.1:8081/v1".into(),
+            model: "qwen3-7b".into(),
+            api_key_env: None,
+        };
+        let router = RoleRouter {
+            main: Some(main.clone()),
+            worker: Some(worker.clone()),
+            ..RoleRouter::default()
+        };
+        assert_eq!(router.resolve(ModelRole::Worker), Some(&worker));
+        assert_eq!(router.resolve(ModelRole::Critic), Some(&main));
+        assert_eq!(router.resolve(ModelRole::Compact), Some(&main));
     }
 }

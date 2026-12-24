@@ -243,6 +243,45 @@ pub struct ShellConfig {
     pub trace_path: Option<PathBuf>,
 }
 
+
+/// Client-side `[runtime.roles]` table routing each [`crate::providers::ModelRole`]
+/// to its own local or external OpenAI-compatible endpoint.
+#[derive(Debug, Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RolesConfig {
+    #[serde(flatten)]
+    pub router: crate::providers::RoleRouter,
+}
+
+impl RolesConfig {
+    /// Load from `path`; a missing file or section reads as empty defaults.
+    ///
+    /// # Errors
+    /// When the file exists but cannot be parsed.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Ok(load_runtime_section(path, "roles")?.unwrap_or_default())
+    }
+
+    /// Persist to `path`, leaving every sibling section untouched.
+    ///
+    /// # Errors
+    /// When the file cannot be read or written.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        save_runtime_section(path, "roles", self)
+    }
+
+    /// Load from the user-level config; unreadable reads as empty with a log.
+    #[must_use]
+    pub fn load_global() -> Self {
+        load_global_or_default("roles", Self::load)
+    }
+
+    /// Resolve the route for `role` (explicit override, else `main`).
+    #[must_use]
+    pub fn resolve(&self, role: crate::providers::ModelRole) -> Option<&crate::providers::RoleRoute> {
+        self.router.resolve(role)
+    }
+}
+
 impl ShellConfig {
     /// Load from `path`; a missing file or section reads as default (`bash`).
     ///
@@ -776,5 +815,36 @@ enabled = true
             Some(16384)
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn roles_config_round_trips_and_resolves_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let cfg = RolesConfig {
+            router: crate::providers::RoleRouter {
+                main: Some(crate::providers::RoleRoute {
+                    base_url: "http://127.0.0.1:8080/v1".into(),
+                    model: "devstral-24b".into(),
+                    api_key_env: None,
+                }),
+                worker: Some(crate::providers::RoleRoute {
+                    base_url: "http://127.0.0.1:8081/v1".into(),
+                    model: "qwen3-8b".into(),
+                    api_key_env: None,
+                }),
+                ..crate::providers::RoleRouter::default()
+            },
+        };
+        cfg.save(&path).unwrap();
+        let loaded = RolesConfig::load(&path).unwrap();
+        assert_eq!(
+            loaded.resolve(crate::providers::ModelRole::Worker).map(|r| r.model.as_str()),
+            Some("qwen3-8b")
+        );
+        assert_eq!(
+            loaded.resolve(crate::providers::ModelRole::Critic).map(|r| r.model.as_str()),
+            Some("devstral-24b")
+        );
     }
 }
