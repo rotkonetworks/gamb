@@ -6,6 +6,114 @@ use super::protocol::{ToolCall, Usage};
 use crate::protocol::{Attachment, UserInputPayload};
 use crate::tools::media::ToolOutputAttachment;
 
+/// Best-effort bounded repair for common local-OSS malformed JSON tool arguments
+/// (markdown code fences, trailing commas, unclosed quotes/braces/brackets).
+/// Returns `Some(repaired)` only when the result parses as valid JSON.
+pub(crate) fn repair_tool_call_arguments(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some("{}".to_owned());
+    }
+    if serde_json::from_str::<Value>(trimmed).is_ok() {
+        return Some(trimmed.to_owned());
+    }
+
+    // 1. Strip surrounding markdown code fences (```json ... ```).
+    let unfenced = if let Some(rest) = trimmed.strip_prefix("```") {
+        let body = rest
+            .split_once('\n')
+            .map_or(rest, |(_, after)| after)
+            .trim();
+        body.strip_suffix("```").unwrap_or(body).trim()
+    } else {
+        trimmed
+    };
+    if serde_json::from_str::<Value>(unfenced).is_ok() {
+        return Some(unfenced.to_owned());
+    }
+
+    // 2. Remove trailing commas before `}` or `]` outside strings.
+    let mut cleaned = String::with_capacity(unfenced.len() + 8);
+    let mut in_string = false;
+    let mut escaped = false;
+    let chars: Vec<char> = unfenced.chars().collect();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if in_string {
+            cleaned.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            cleaned.push(ch);
+            continue;
+        }
+        if ch == ',' {
+            let next_non_ws = chars[i + 1..].iter().copied().find(|c| !c.is_whitespace());
+            if matches!(next_non_ws, Some('}' | ']')) {
+                continue;
+            }
+        }
+        cleaned.push(ch);
+    }
+    if serde_json::from_str::<Value>(&cleaned).is_ok() {
+        return Some(cleaned);
+    }
+
+    // 3. Close any unclosed string literal and open `{`/`[` delimiters.
+    let mut candidate = cleaned;
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_str = false;
+    let mut esc = false;
+    for ch in candidate.chars() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' => {
+                if stack.last() == Some(&ch) {
+                    stack.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_str {
+        candidate.push('"');
+    }
+    while let Some(close) = stack.pop() {
+        candidate.push(close);
+    }
+    if serde_json::from_str::<Value>(&candidate).is_ok() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Terse feedback message returned when a tool call's JSON arguments cannot be repaired.
+pub(crate) fn malformed_args_retry_hint(raw: &str) -> String {
+    let preview: String = raw.trim().chars().take(120).collect();
+    format!("Invalid JSON tool arguments (could not repair): `{preview}`. Retry with valid JSON.")
+}
+
 /// One message in the conversation.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
 #[ts(export, optional_fields = nullable)]
@@ -179,12 +287,14 @@ impl Message {
             for item in &mut items {
                 // The provider rejects a request echoing a malformed call; the
                 // call's tool result already reports the raw arguments.
-                let malformed = item["type"] == "function_call"
-                    && item["arguments"]
-                        .as_str()
-                        .is_some_and(|args| serde_json::from_str::<Value>(args).is_err());
-                if malformed {
-                    item["arguments"] = "{}".into();
+                if item["type"] == "function_call" {
+                    if let Some(args) = item["arguments"].as_str() {
+                        if serde_json::from_str::<Value>(args).is_err() {
+                            item["arguments"] = repair_tool_call_arguments(args)
+                                .unwrap_or_else(|| "{}".to_owned())
+                                .into();
+                        }
+                    }
                 }
             }
             return items;
@@ -301,11 +411,9 @@ impl Message {
             let calls: Vec<Value> = tool_calls
                 .iter()
                 .map(|call| {
-                    let args = if serde_json::from_str::<Value>(&call.function.arguments).is_ok() {
-                        call.function.arguments.as_str()
-                    } else {
-                        "{}"
-                    };
+                    let repaired = repair_tool_call_arguments(&call.function.arguments)
+                        .unwrap_or_else(|| "{}".to_owned());
+                    let args = repaired.as_str();
                     serde_json::json!({
                         "id": call.id,
                         "type": "function",
@@ -450,14 +558,18 @@ mod tests {
     }
 
     #[test]
-    fn malformed_call_arguments_are_echoed_as_an_empty_object() {
+    fn malformed_call_arguments_are_repaired_or_empty_object() {
         let reply = Message::assistant("").with_response_items([
             serde_json::json!({"type": "function_call", "arguments": r#"{"cmd":"ls"#}),
-            serde_json::json!({"type": "function_call", "arguments": r#"{"cmd":"ls"}"#}),
+            serde_json::json!({"type": "function_call", "arguments": r#"{"cmd":"ls",}"#}),
+            serde_json::json!({"type": "function_call", "arguments": "```json\n{\"cmd\":\"pwd\"}\n```"}),
+            serde_json::json!({"type": "function_call", "arguments": "not json at all"}),
         ]);
         let items = reply.to_response_items();
-        assert_eq!(items[0]["arguments"], "{}");
+        assert_eq!(items[0]["arguments"], r#"{"cmd":"ls"}"#);
         assert_eq!(items[1]["arguments"], r#"{"cmd":"ls"}"#);
+        assert_eq!(items[2]["arguments"], r#"{"cmd":"pwd"}"#);
+        assert_eq!(items[3]["arguments"], "{}");
     }
 
     #[test]

@@ -12,7 +12,7 @@ use super::error::LlmError;
 use super::message::{Message, Reply};
 use super::protocol::ToolSpec;
 use super::{LlmClient, LlmStreamHandler, LlmStreamOutput};
-use crate::constants::llm_api::{DEFAULT_MAX_RETRIES, MAX_RETRY_BACKOFF};
+use crate::constants::llm_api::{DEFAULT_MAX_RETRIES, LOOPBACK_MAX_RETRIES, LOOPBACK_MAX_RETRY_BACKOFF, MAX_RETRY_BACKOFF};
 use crate::retry::{run_with_retry, Schedule, StdSchedule};
 
 /// The standard retry schedule for Sakana Code.
@@ -35,6 +35,15 @@ pub fn fast_retry_schedule(max_retries: usize) -> StdSchedule {
         .with_max_attempts(max_retries)
 }
 
+/// Fast fail-closed retry schedule for local loopback inference servers.
+pub fn loopback_retry_schedule() -> StdSchedule {
+    StdSchedule::from_millis(250)
+        .with_factor(2.0)
+        .with_max_duration(LOOPBACK_MAX_RETRY_BACKOFF)
+        .with_mul_jitter(1.0, 1.25)
+        .with_max_attempts(LOOPBACK_MAX_RETRIES)
+}
+
 /// The default policy with `SAKANA_MAX_RETRIES` honored when set.
 fn from_env() -> StdSchedule {
     let max_retries = std::env::var("SAKANA_MAX_RETRIES")
@@ -55,6 +64,17 @@ impl Retryable {
     /// Wrap a client with the retry policy configured for this process.
     pub fn new(inner: LlmClient) -> Self {
         Self::from_parts(Box::new(inner), from_env())
+    }
+
+    /// Wrap a client using the short loopback retry schedule when `base_url`
+    /// points at a local server, or the default cloud schedule otherwise.
+    pub fn for_base_url(inner: LlmClient, base_url: &str) -> Self {
+        let schedule = if super::discovery::is_loopback_url(base_url) {
+            loopback_retry_schedule()
+        } else {
+            from_env()
+        };
+        Self::from_parts(Box::new(inner), schedule)
     }
 
     /// Wrap a client with an explicit retry policy.
@@ -326,5 +346,14 @@ mod tests {
 
         assert_eq!(reply.message().content.as_deref(), Some(""));
         assert!(reply.usage().is_none());
+    }
+
+    #[test]
+    fn loopback_schedule_uses_short_cap_and_attempt_count() {
+        let delays: Vec<Duration> = loopback_retry_schedule().delays().collect();
+        assert_eq!(delays.len(), LOOPBACK_MAX_RETRIES);
+        for d in delays {
+            assert!(d <= LOOPBACK_MAX_RETRY_BACKOFF.mul_f64(1.25));
+        }
     }
 }

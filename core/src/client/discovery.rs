@@ -123,6 +123,47 @@ pub(crate) fn parse_ollama_show(value: &Value) -> Option<u64> {
     None
 }
 
+
+/// Return `true` when `base_url` targets a loopback host (`localhost`, `127.0.0.1`, `[::1]`).
+pub fn is_loopback_url(base_url: &str) -> bool {
+    let without_scheme = base_url
+        .split_once("://")
+        .map_or(base_url, |(_, rest)| rest);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default();
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
+/// Resolve the effective context window: explicit `configured` value wins;
+/// otherwise probe local loopback inference endpoints only.
+pub async fn resolve_context_window(
+    base_url: &str,
+    model: &str,
+    api_key: &str,
+    configured: Option<u64>,
+) -> Option<u64> {
+    if let Some(n) = configured.filter(|&n| n > 0) {
+        return Some(n);
+    }
+    if !is_loopback_url(base_url) {
+        return None;
+    }
+    discover_context_window(base_url, model, api_key).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +191,14 @@ mod tests {
         assert_eq!(parse_ollama_show(&j1), Some(40960));
         let j2 = serde_json::json!({ "parameters": "temperature 0.2\nnum_ctx 12288\n" });
         assert_eq!(parse_ollama_show(&j2), Some(12288));
+    }
+
+    #[test]
+    fn detects_loopback_urls_with_exact_host_boundary() {
+        assert!(is_loopback_url("http://127.0.0.1:8080/v1"));
+        assert!(is_loopback_url("http://localhost:11434/v1"));
+        assert!(is_loopback_url("http://[::1]:8000/v1"));
+        assert!(!is_loopback_url("http://localhost.evil.com/v1"));
+        assert!(!is_loopback_url("https://api.openai.com/v1"));
     }
 }
