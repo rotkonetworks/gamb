@@ -31,11 +31,26 @@ pub struct OwnedEscalation {
     pub ask: AskEntry,
 }
 
+/// Host-side resource limits enforced before waking sleeping ensembles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerLimits {
+    /// Maximum ensembles allowed in `Queued` or `Running` concurrently.
+    pub max_running: usize,
+}
+
+impl Default for SchedulerLimits {
+    fn default() -> Self {
+        Self { max_running: usize::MAX }
+    }
+}
+
 /// Outcome of a single scheduler poll pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SchedulerReport {
     pub wakes: Vec<WakeBatch>,
     pub dropped_hop_limit: usize,
+    pub deferred_for_slots: usize,
+    pub blocked_for_budget: usize,
     pub pending_escalations: Vec<OwnedEscalation>,
 }
 
@@ -49,10 +64,47 @@ pub fn poll_once(
     ensembles: &mut [EnsembleSpec],
     limit_per_channel: usize,
 ) -> std::io::Result<SchedulerReport> {
+    poll_once_with_limits(
+        bus_root,
+        ask_dir,
+        ensembles,
+        limit_per_channel,
+        SchedulerLimits::default(),
+        |_| true,
+    )
+}
+
+/// Run one scheduler pass enforcing `limits.max_running` VRAM/slot concurrency
+/// and a pre-wake `budget_ok` predicate (exhausted ensembles become `Blocked`
+/// without advancing their cursor).
+pub fn poll_once_with_limits<B>(
+    bus_root: &Path,
+    ask_dir: &Path,
+    ensembles: &mut [EnsembleSpec],
+    limit_per_channel: usize,
+    limits: SchedulerLimits,
+    mut budget_ok: B,
+) -> std::io::Result<SchedulerReport>
+where
+    B: FnMut(&EnsembleSpec) -> bool,
+{
     let mut report = SchedulerReport::default();
+    let mut active_slots = ensembles
+        .iter()
+        .filter(|e| matches!(e.state, EnsembleState::Running | EnsembleState::Queued))
+        .count();
 
     for spec in ensembles.iter_mut() {
         if !matches!(spec.state, EnsembleState::Sleeping | EnsembleState::Queued) {
+            continue;
+        }
+        if spec.state == EnsembleState::Sleeping && !budget_ok(spec) {
+            spec.state = EnsembleState::Blocked;
+            report.blocked_for_budget += 1;
+            continue;
+        }
+        if spec.state == EnsembleState::Sleeping && active_slots >= limits.max_running {
+            report.deferred_for_slots += 1;
             continue;
         }
         let mut next_cursor = spec.cursor.clone();
@@ -101,8 +153,9 @@ pub fn poll_once(
         if let Some(c) = next_cursor {
             spec.cursor = Some(c);
         }
-        if woke_any {
+        if woke_any && spec.state == EnsembleState::Sleeping {
             spec.state = EnsembleState::Queued;
+            active_slots += 1;
         }
     }
 
@@ -237,5 +290,50 @@ mod tests {
         let report2 = poll_once(bus.path(), asks.path(), &mut ensembles, 32).unwrap();
         assert!(report2.wakes.is_empty());
         assert_eq!(report2.dropped_hop_limit, 0);
+    }
+
+    #[test]
+    fn enforces_max_running_slots_and_blocks_exhausted_budget() {
+        let bus = tempfile::tempdir().unwrap();
+        let asks = tempfile::tempdir().unwrap();
+        write_bus_msg(
+            bus.path(),
+            "work",
+            "0000000000000001-000",
+            r#"{"ts":1,"from":"lead","hop":0,"text":"job"}"#,
+        );
+        let mk = |id: &str, budget: Option<&str>| EnsembleSpec {
+            id: id.into(),
+            owner: Owner::Shared,
+            escalation: EscalationPolicy::Never,
+            state: EnsembleState::Sleeping,
+            channels: vec!["work".into()],
+            cursor: None,
+            budget_ref: budget.map(str::to_owned),
+            slot_id: None,
+            max_hop: 8,
+        };
+        let mut ensembles = vec![
+            mk("broke", Some("empty")),
+            mk("w1", Some("ok")),
+            mk("w2", Some("ok")),
+        ];
+        let report = poll_once_with_limits(
+            bus.path(),
+            asks.path(),
+            &mut ensembles,
+            16,
+            SchedulerLimits { max_running: 1 },
+            |e| e.budget_ref.as_deref() != Some("empty"),
+        )
+        .unwrap();
+        assert_eq!(report.blocked_for_budget, 1);
+        assert_eq!(ensembles[0].state, EnsembleState::Blocked);
+        assert_eq!(report.wakes.len(), 1);
+        assert_eq!(report.wakes[0].ensemble_id, "w1");
+        assert_eq!(ensembles[1].state, EnsembleState::Queued);
+        assert_eq!(report.deferred_for_slots, 1);
+        assert_eq!(ensembles[2].state, EnsembleState::Sleeping);
+        assert!(ensembles[2].cursor.is_none());
     }
 }
