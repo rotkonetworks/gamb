@@ -333,6 +333,32 @@ impl Provider {
     }
 }
 
+/// Logical model role for per-role local/remote routing.
+#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelRole {
+    Main,
+    Worker,
+    Critic,
+    Compact,
+    Title,
+}
+
+/// Optional per-role override pointing at a specific provider/model.
+#[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize)]
+pub struct RoleRoute {
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+}
+
+/// Parse all entries from a `providers.json` document (multi-provider registry).
+pub fn parse_all_providers(text: &str) -> anyhow::Result<Vec<Provider>> {
+    let file: ProvidersFile = serde_json::from_str(text)?;
+    Ok(file.providers)
+}
+
 /// The active provider, read once per process.
 pub fn active() -> &'static Provider {
     static ACTIVE: LazyLock<Provider> = LazyLock::new(|| {

@@ -8,6 +8,7 @@ use anyhow::Context;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+pub mod discovery;
 pub(crate) mod error;
 pub(crate) mod http;
 pub(crate) mod message;
@@ -23,7 +24,7 @@ use protocol::ToolSpec;
 
 pub use crate::constants::llm_api::DEFAULT_MODEL;
 pub use error::LlmError;
-pub use http::Client as HttpClient;
+pub use http::{Client as HttpClient, RequestOptions, WireApi};
 
 // TODO: significant overlap with `BoxFuture` in tools/tooldefs.rs, consider merging.
 pub type LlmStreamOutput<'a, T> =

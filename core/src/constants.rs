@@ -68,6 +68,12 @@ pub mod llm_api {
     /// Maximum delay between retries, before jitter is applied.
     pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(32);
 
+    /// Fast-fail retry budget for loopback local OSS servers.
+    pub const LOOPBACK_MAX_RETRIES: usize = 2;
+
+    /// Fast-fail backoff cap for loopback local OSS servers.
+    pub const LOOPBACK_MAX_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+
     /// `User-Agent` sent when the frontend sets no client name.
     pub const DEFAULT_CLIENT_NAME: &str = "sakana-code";
 }
@@ -132,6 +138,9 @@ Be concise, structured, and focused on helping the next LLM seamlessly continue 
     /// Token budget for recent user messages kept verbatim in the compacted
     /// history. Matches codex's `COMPACT_USER_MESSAGE_MAX_TOKENS`.
     pub const COMPACT_USER_MESSAGE_MAX_TOKENS: u64 = 20_000;
+
+    /// Tight verbatim user-message budget for small-context (4k-32k) local profiles.
+    pub const LOCAL_COMPACT_USER_MESSAGE_MAX_TOKENS: u64 = 2_000;
 
     /// Default interval at which `wait_sub_tasks` checks sub-task status.
     ///
