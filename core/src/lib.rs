@@ -43,6 +43,7 @@
 #![allow(unknown_lints)]
 
 pub mod agent;
+pub mod ask_queue;
 pub mod attachments;
 pub mod client;
 pub mod constants;
