@@ -45,6 +45,11 @@ pub enum BoundedMemoryError {
         chars: usize,
         limit: usize,
     },
+    InvalidScope(String),
+    PermissionDenied {
+        writer: String,
+        target: String,
+    },
     Io(std::io::Error),
 }
 
@@ -84,6 +89,80 @@ pub fn write_bounded(root: &Path, slot: MemorySlot, content: &str) -> Result<(),
     Ok(())
 }
 
+
+/// Scoped memory namespace shared between SakanaCode-spawned and standalone `zish` ensembles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryScope {
+    /// `~/.zish/memory/USER.md` — human operator / SakanaCode only.
+    OperatorUser,
+    /// `~/.zish/memory/ensembles/<id>/MEMORY.md` — owned by `<id>`.
+    Ensemble(String),
+}
+
+fn valid_ensemble_id(id: &str) -> bool {
+    !id.is_empty() && !id.contains('/') && !id.contains("..") && !id.contains('\0')
+}
+
+/// Default root directory: `~/.zish`.
+pub fn default_zish_home() -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join(".zish"))
+}
+
+/// Resolve the directory and slot for a scoped memory target under `zish_home`.
+pub fn resolve_scope(
+    zish_home: &Path,
+    scope: &MemoryScope,
+) -> Result<(PathBuf, MemorySlot), BoundedMemoryError> {
+    match scope {
+        MemoryScope::OperatorUser => Ok((zish_home.join("memory"), MemorySlot::User)),
+        MemoryScope::Ensemble(id) => {
+            if !valid_ensemble_id(id) {
+                return Err(BoundedMemoryError::InvalidScope(id.clone()));
+            }
+            Ok((
+                zish_home.join("memory").join("ensembles").join(id),
+                MemorySlot::Memory,
+            ))
+        }
+    }
+}
+
+/// Read scoped memory text (`""` when absent).
+pub fn read_scoped(zish_home: &Path, scope: &MemoryScope) -> Result<String, BoundedMemoryError> {
+    let (dir, slot) = resolve_scope(zish_home, scope)?;
+    Ok(read_bounded(&dir, slot)?)
+}
+
+/// Write scoped memory enforcing single-writer ownership and hard char caps.
+pub fn write_scoped(
+    zish_home: &Path,
+    scope: &MemoryScope,
+    writer_id: &str,
+    is_human_operator: bool,
+    content: &str,
+) -> Result<(), BoundedMemoryError> {
+    match scope {
+        MemoryScope::OperatorUser => {
+            if !is_human_operator {
+                return Err(BoundedMemoryError::PermissionDenied {
+                    writer: writer_id.to_owned(),
+                    target: "USER.md".to_owned(),
+                });
+            }
+        }
+        MemoryScope::Ensemble(target_id) => {
+            if !is_human_operator && writer_id != target_id {
+                return Err(BoundedMemoryError::PermissionDenied {
+                    writer: writer_id.to_owned(),
+                    target: target_id.clone(),
+                });
+            }
+        }
+    }
+    let (dir, slot) = resolve_scope(zish_home, scope)?;
+    write_bounded(&dir, slot, content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +185,32 @@ mod tests {
             read_bounded(dir.path(), MemorySlot::User).unwrap(),
             "prefer zero python"
         );
+    }
+
+    #[test]
+    fn enforces_single_writer_ownership_across_scopes() {
+        let home = tempfile::tempdir().unwrap();
+        let user_scope = MemoryScope::OperatorUser;
+        let a_scope = MemoryScope::Ensemble("worker-a".into());
+
+        // Worker cannot mutate operator USER.md or another ensemble's MEMORY.md.
+        assert!(matches!(
+            write_scoped(home.path(), &user_scope, "worker-a", false, "hijack"),
+            Err(BoundedMemoryError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            write_scoped(home.path(), &a_scope, "worker-b", false, "bleed"),
+            Err(BoundedMemoryError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            resolve_scope(home.path(), &MemoryScope::Ensemble("../escape".into())),
+            Err(BoundedMemoryError::InvalidScope(_))
+        ));
+
+        // Authorized operator and owner succeed.
+        write_scoped(home.path(), &user_scope, "human", true, "zero python").unwrap();
+        write_scoped(home.path(), &a_scope, "worker-a", false, "local note").unwrap();
+        assert_eq!(read_scoped(home.path(), &user_scope).unwrap(), "zero python");
+        assert_eq!(read_scoped(home.path(), &a_scope).unwrap(), "local note");
     }
 }

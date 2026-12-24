@@ -4,6 +4,8 @@
 //! `bus` cursor deltas passing hop-limit and ownership checks. Human UIs read
 //! only green-edge escalations permitted by each ensemble's [`EscalationPolicy`].
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 
 use crate::ask_queue::AskEntry;
@@ -142,6 +144,50 @@ pub fn escalation_inbox<'a>(
     out
 }
 
+
+/// Default shared manifest directory: `~/.zish/ensembles`.
+pub fn default_ensembles_dir() -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join(".zish").join("ensembles"))
+}
+
+/// Load declarative `*.toml` ensemble manifests shared between SakanaCode-spawned
+/// and standalone `zish` instances.
+///
+/// Rejects manifests whose `id` does not match the filename stem so one file
+/// cannot spoof another ensemble's identity.
+pub fn load_ensemble_manifests(dir: &Path) -> std::io::Result<Vec<EnsembleSpec>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut specs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.starts_with('.') || stem.contains('/') || stem.contains("..") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(spec) = toml::from_str::<EnsembleSpec>(&raw) else {
+            continue;
+        };
+        if spec.id != stem {
+            continue;
+        }
+        specs.push(spec);
+    }
+    specs.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(specs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +253,26 @@ mod tests {
         let inbox = escalation_inbox(&asks, &ensembles);
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].ensemble_id, "captain");
+    }
+
+    #[test]
+    fn loads_manifests_and_rejects_id_stem_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("scout.toml"),
+            "id = \"scout\"\nowner = \"external\"\nescalation = \"never\"\nchannels = [\"tasks\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("spoof.toml"),
+            "id = \"captain\"\nowner = { human = \"alice\" }\n",
+        )
+        .unwrap();
+        let loaded = load_ensemble_manifests(dir.path()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "scout");
+        assert_eq!(loaded[0].owner, Owner::External);
+        assert_eq!(loaded[0].escalation, EscalationPolicy::Never);
+        assert_eq!(loaded[0].channels, vec!["tasks"]);
     }
 }
