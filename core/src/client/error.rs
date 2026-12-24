@@ -236,6 +236,9 @@ fn is_overflow_message(text: &str) -> bool {
         "too many tokens",
         "request too long",
         "prompt too long",
+        "exceeds the available context size",
+        "n_ctx",
+        "kv cache",
     ]
     .iter()
     .any(|phrase| text.contains(phrase))

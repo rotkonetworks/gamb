@@ -23,7 +23,29 @@ use crate::constants::llm_api::HTTP2_RESPONSE_HEADERS_TIMEOUT as RESPONSE_HEADER
 use crate::constants::llm_api::STREAM_IDLE_TIMEOUT;
 use crate::retry::TimeoutOrCancelled;
 
-/// Talks to an OpenAI-compatible `/responses` endpoint.
+/// Wire protocol spoken by [`Client`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WireApi {
+    #[default]
+    Responses,
+    ChatCompletions,
+}
+
+/// Optional sampling, KV-cache, and template knobs for local OSS servers
+/// (`llama-server`, `ollama`, `vllm`, `sglang`).
+#[derive(Clone, Debug, Default)]
+pub struct RequestOptions {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub min_p: Option<f64>,
+    pub repeat_penalty: Option<f64>,
+    pub max_tokens: Option<u64>,
+    pub cache_prompt: Option<bool>,
+    pub slot_id: Option<i64>,
+    pub chat_template_kwargs: Option<Value>,
+}
+
+/// Talks to an OpenAI-compatible `/responses` or `/chat/completions` endpoint.
 #[derive(Clone, Debug)]
 pub struct Client {
     http: reqwest::Client,
@@ -40,6 +62,8 @@ pub struct Client {
     session_id: Option<String>,
     /// Value of the `User-Agent` header on every request.
     client_name: HeaderValue,
+    wire_api: WireApi,
+    options: RequestOptions,
 }
 
 impl Client {
@@ -66,7 +90,24 @@ impl Client {
             metadata: BTreeMap::new(),
             session_id: None,
             client_name: HeaderValue::from_static(DEFAULT_CLIENT_NAME),
+            wire_api: WireApi::Responses,
+            options: RequestOptions::default(),
         }
+    }
+
+    /// Select `/responses` (default) or `/chat/completions` wire protocol.
+    #[must_use]
+    pub const fn with_wire_api(mut self, wire_api: WireApi) -> Self {
+        self.wire_api = wire_api;
+        self
+    }
+
+    /// Attach local sampling, KV-cache (`cache_prompt` / `slot_id`), or
+    /// `chat_template_kwargs` overrides.
+    #[must_use]
+    pub fn with_request_options(mut self, options: RequestOptions) -> Self {
+        self.options = options;
+        self
     }
 
     /// Name this frontend in `User-Agent`, e.g. `sakana-code-cli/1.2.3`.
@@ -140,8 +181,11 @@ impl Client {
         self
     }
 
-    /// Build request payload JSON.
+    /// Build request payload JSON for the configured wire API.
     fn build_request_payload(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
+        if self.wire_api == WireApi::ChatCompletions {
+            return self.build_chat_completions_payload(messages, tools);
+        }
         let input: Vec<Value> = messages
             .iter()
             .flat_map(Message::to_response_items)
@@ -173,6 +217,67 @@ impl Client {
         body
     }
 
+    fn build_chat_completions_payload(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
+        let msgs: Vec<Value> = messages
+            .iter()
+            .filter_map(Message::to_chat_completion_message)
+            .collect();
+        let mut body = serde_json::json!({
+            "model": self.model,
+            "messages": msgs,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        let chat_tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                let raw = t.to_json_value();
+                if raw.get("type").and_then(Value::as_str) == Some("function")
+                    && raw.get("function").is_some()
+                {
+                    raw
+                } else {
+                    serde_json::json!({
+                        "type": "function",
+                        "function": {
+                            "name": raw.get("name"),
+                            "description": raw.get("description"),
+                            "parameters": raw.get("parameters"),
+                        }
+                    })
+                }
+            })
+            .collect();
+        if !chat_tools.is_empty() {
+            body["tools"] = Value::Array(chat_tools);
+        }
+        if let Some(v) = self.options.temperature {
+            body["temperature"] = serde_json::json!(v);
+        }
+        if let Some(v) = self.options.top_p {
+            body["top_p"] = serde_json::json!(v);
+        }
+        if let Some(v) = self.options.min_p {
+            body["min_p"] = serde_json::json!(v);
+        }
+        if let Some(v) = self.options.repeat_penalty {
+            body["repeat_penalty"] = serde_json::json!(v);
+        }
+        if let Some(v) = self.options.max_tokens {
+            body["max_tokens"] = serde_json::json!(v);
+        }
+        if let Some(v) = self.options.cache_prompt {
+            body["cache_prompt"] = serde_json::json!(v);
+        }
+        if let Some(v) = self.options.slot_id {
+            body["slot_id"] = serde_json::json!(v);
+        }
+        if let Some(v) = &self.options.chat_template_kwargs {
+            body["chat_template_kwargs"] = v.clone();
+        }
+        body
+    }
+
     /// Build and issue a Stream-API request.
     pub fn stream<'a, H>(
         &'a self,
@@ -189,12 +294,18 @@ impl Client {
         let messages = messages.to_vec();
         Box::pin(async move {
             let body = self.build_request_payload(&messages, &tools);
+            let endpoint = match self.wire_api {
+                WireApi::Responses => format!("{}/responses", self.base_url),
+                WireApi::ChatCompletions => format!("{}/chat/completions", self.base_url),
+            };
             let mut request = self
                 .http
-                .post(format!("{}/responses", self.base_url))
-                .bearer_auth(&self.api_key)
+                .post(endpoint)
                 .header(USER_AGENT, &self.client_name)
                 .json(&body);
+            if !self.api_key.trim().is_empty() {
+                request = request.bearer_auth(&self.api_key);
+            }
             if let Some(session_id) = &self.session_id {
                 request = request.header("x-session-affinity", session_id);
                 request = request.header("x-session-id", session_id);

@@ -19,6 +19,8 @@ pub struct StreamAccumulator<H> {
     error: Option<LlmError>,
     completed: bool,
     reasoning: Vec<(String, u32, String)>,
+    in_think_tag: bool,
+    think_buf: String,
 }
 
 impl<H> StreamAccumulator<H>
@@ -36,6 +38,8 @@ where
             error: None,
             completed: false,
             reasoning: Vec::new(),
+            in_think_tag: false,
+            think_buf: String::new(),
         }
     }
 
@@ -55,8 +59,7 @@ where
         };
 
         if event.get("type").is_none() {
-            log::warn!("legacy chat-completion event is no longer supported");
-            return false;
+            return self.ingest_chat_completion(&event);
         }
         if let Some(id) = event.pointer("/response/id").and_then(Value::as_str) {
             self.response_id = Some(id.to_owned());
@@ -150,6 +153,163 @@ where
         false
     }
 
+    /// Ingest one OpenAI `/v1/chat/completions` streaming chunk.
+    fn ingest_chat_completion(&mut self, event: &Value) -> bool {
+        if let Some(id) = event.get("id").and_then(Value::as_str) {
+            if self.response_id.is_none() {
+                self.response_id = Some(id.to_owned());
+            }
+        }
+        if let Some(usage) = event.get("usage").and_then(chat_completion_usage) {
+            self.usage = Some(usage);
+        }
+        if let Some(err) = event.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("chat completions stream error");
+            self.error = Some(LlmError::Stream(msg.to_owned()));
+            return true;
+        }
+
+        let Some(choice) = event
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        else {
+            return false;
+        };
+
+        if let Some(delta) = choice.get("delta") {
+            // Reasoning deltas (llama.cpp / DeepSeek / vLLM / SGLang)
+            let reasoning = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(Value::as_str);
+            if let Some(r) = reasoning {
+                if !r.is_empty() {
+                    self.emit_reasoning_text(r);
+                }
+            }
+
+            if let Some(text) = delta.get("content").and_then(Value::as_str) {
+                if !text.is_empty() {
+                    self.ingest_text_with_think_tags(text);
+                }
+            }
+
+            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let acc = self.tool_calls.entry(index).or_default();
+                    if let Some(id) = call.get("id").and_then(Value::as_str) {
+                        if !id.is_empty() {
+                            acc.id = id.to_owned();
+                        }
+                    }
+                    if let Some(func) = call.get("function") {
+                        if let Some(name) = func.get("name").and_then(Value::as_str) {
+                            acc.name.push_str(name);
+                        }
+                        if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                            acc.arguments.push_str(args);
+                        }
+                    }
+                }
+            }
+        }
+
+        if choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .is_some()
+        {
+            self.flush_think_buf();
+            self.completed = true;
+        }
+        false
+    }
+
+    fn emit_reasoning_text(&mut self, delta: &str) {
+        let item_id = "reasoning".to_owned();
+        self.reasoning.push((item_id.clone(), 0, delta.to_owned()));
+        let _ = self.handler.on_reasoning_delta(&item_id, 0, delta);
+    }
+
+    fn emit_content_text(&mut self, delta: &str) {
+        self.content.push_str(delta);
+        let _ = self.handler.on_message_delta(delta);
+    }
+
+    /// Split inline `<think>...</think>` tags across chunk boundaries.
+    fn ingest_text_with_think_tags(&mut self, chunk: &str) {
+        self.think_buf.push_str(chunk);
+        loop {
+            if self.in_think_tag {
+                if let Some(pos) = self.think_buf.find("</think>") {
+                    let r = self.think_buf[..pos].to_owned();
+                    self.think_buf.drain(..pos + "</think>".len());
+                    self.in_think_tag = false;
+                    if !r.is_empty() {
+                        self.emit_reasoning_text(&r);
+                    }
+                } else {
+                    // Hold back a potential partial closing tag.
+                    let keep = self.think_buf.len().saturating_sub("</think>".len() - 1);
+                    if keep > 0 {
+                        let safe = self.floor_char_boundary(keep);
+                        if safe > 0 {
+                            let r = self.think_buf[..safe].to_owned();
+                            self.think_buf.drain(..safe);
+                            self.emit_reasoning_text(&r);
+                        }
+                    }
+                    break;
+                }
+            } else if let Some(pos) = self.think_buf.find("<think>") {
+                let text = self.think_buf[..pos].to_owned();
+                self.think_buf.drain(..pos + "<think>".len());
+                self.in_think_tag = true;
+                if !text.is_empty() {
+                    self.emit_content_text(&text);
+                }
+            } else {
+                let keep = self.think_buf.len().saturating_sub("<think>".len() - 1);
+                if keep > 0 {
+                    let safe = self.floor_char_boundary(keep);
+                    if safe > 0 {
+                        let text = self.think_buf[..safe].to_owned();
+                        self.think_buf.drain(..safe);
+                        self.emit_content_text(&text);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    fn flush_think_buf(&mut self) {
+        if self.think_buf.is_empty() {
+            return;
+        }
+        let rest = std::mem::take(&mut self.think_buf);
+        if self.in_think_tag {
+            self.emit_reasoning_text(&rest);
+        } else {
+            self.emit_content_text(&rest);
+        }
+    }
+
+    fn floor_char_boundary(&self, mut index: usize) -> usize {
+        if index >= self.think_buf.len() {
+            return self.think_buf.len();
+        }
+        while index > 0 && !self.think_buf.is_char_boundary(index) {
+            index -= 1;
+        }
+        index
+    }
+
     fn seed_function_call(&mut self, index: usize, item: &Value) {
         if item.get("type").and_then(Value::as_str) != Some("function_call") {
             return;
@@ -189,7 +349,8 @@ where
     }
 
     /// Finish into the assembled reply (message + reported usage).
-    pub fn into_reply(self) -> Reply {
+    pub fn into_reply(mut self) -> Reply {
+        self.flush_think_buf();
         let usage = self.usage;
         Reply::from_parts(self.into_message(), usage)
     }
@@ -236,6 +397,26 @@ fn event_index(event: &Value) -> usize {
         .get("output_index")
         .and_then(Value::as_u64)
         .unwrap_or(0) as usize
+}
+
+
+fn chat_completion_usage(value: &Value) -> Option<Usage> {
+    let prompt_tokens = value.get("prompt_tokens")?.as_u64()?;
+    let completion_tokens = value.get("completion_tokens")?.as_u64()?;
+    let total_tokens = value
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(prompt_tokens + completion_tokens);
+    let cached_prompt_tokens = value
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        cached_prompt_tokens,
+    })
 }
 
 fn response_usage(value: &Value) -> Option<Usage> {

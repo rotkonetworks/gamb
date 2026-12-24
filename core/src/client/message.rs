@@ -251,6 +251,76 @@ impl Message {
         }
         items
     }
+    /// Convert one transcript message to an OpenAI `/v1/chat/completions` message object.
+    pub(crate) fn to_chat_completion_message(&self) -> Option<Value> {
+        if self.role == "tool" {
+            return Some(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": self.tool_call_id,
+                "content": self.content.as_deref().unwrap_or_default(),
+            }));
+        }
+
+        let image_urls: Vec<&str> = self
+            .attachments
+            .iter()
+            .map(|a| a.data_url.as_str())
+            .chain(self.tool_output_attachments.iter().map(|a| a.data_url.as_str()))
+            .filter(|url| !url.is_empty())
+            .collect();
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("role".into(), Value::String(self.role.clone()));
+
+        if image_urls.is_empty() {
+            if let Some(content) = &self.content {
+                if self.role == "user" && content.trim().is_empty() && self.tool_calls.is_none() {
+                    return None;
+                }
+                obj.insert("content".into(), Value::String(content.clone()));
+            } else if self.tool_calls.is_none() {
+                return None;
+            }
+        } else {
+            let mut parts: Vec<Value> = Vec::new();
+            if let Some(text) = &self.content {
+                if !text.is_empty() {
+                    parts.push(serde_json::json!({ "type": "text", "text": text }));
+                }
+            }
+            for url in image_urls {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": url },
+                }));
+            }
+            obj.insert("content".into(), Value::Array(parts));
+        }
+
+        if let Some(tool_calls) = &self.tool_calls {
+            let calls: Vec<Value> = tool_calls
+                .iter()
+                .map(|call| {
+                    let args = if serde_json::from_str::<Value>(&call.function.arguments).is_ok() {
+                        call.function.arguments.as_str()
+                    } else {
+                        "{}"
+                    };
+                    serde_json::json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": {
+                            "name": call.function.name,
+                            "arguments": args,
+                        },
+                    })
+                })
+                .collect();
+            obj.insert("tool_calls".into(), Value::Array(calls));
+        }
+
+        Some(Value::Object(obj))
+    }
 }
 
 /// A completed streamed reply
