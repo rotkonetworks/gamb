@@ -213,6 +213,72 @@ impl ComponentParametersConfig {
     }
 }
 
+/// `[runtime.shell]` in the user config: shell executor backend shared by
+/// every surface.
+///
+/// ```toml
+/// [runtime.shell]
+/// backend = "zish"
+/// path = "zish"
+/// trace_path = "/tmp/sakana-zish-trace.jsonl"
+/// ```
+#[derive(Debug, Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellBackend {
+    #[default]
+    Bash,
+    Zish,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ShellConfig {
+    /// Which shell executable runs sandboxed tool commands.
+    #[serde(default)]
+    pub backend: ShellBackend,
+    /// Optional explicit binary path; defaults to `"bash"` or `"zish"` on `PATH`.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Optional JSONL file path opened on `fd 3` when `backend = "zish"`.
+    #[serde(default)]
+    pub trace_path: Option<PathBuf>,
+}
+
+impl ShellConfig {
+    /// Load from `path`; a missing file or section reads as default (`bash`).
+    ///
+    /// # Errors
+    /// When the file exists but cannot be parsed.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Ok(load_runtime_section(path, "shell")?.unwrap_or_default())
+    }
+
+    /// Persist to `path`, leaving every sibling section untouched.
+    ///
+    /// # Errors
+    /// When the file cannot be read or written.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        save_runtime_section(path, "shell", self)
+    }
+
+    /// Load from the user-level config; unreadable reads as default with a log.
+    #[must_use]
+    pub fn load_global() -> Self {
+        load_global_or_default("shell", Self::load)
+    }
+
+    /// Executable name or path passed into [`crate::sandbox::command`].
+    #[must_use]
+    pub fn binary(&self) -> String {
+        if let Some(p) = &self.path {
+            return p.to_string_lossy().into_owned();
+        }
+        match self.backend {
+            ShellBackend::Bash => "bash".to_owned(),
+            ShellBackend::Zish => "zish".to_owned(),
+        }
+    }
+}
+
 /// `[runtime.context]` in the user config: context-budget overrides shared by
 /// every surface (GUI and CLI read the same file).
 ///
@@ -681,6 +747,34 @@ enabled = true
         config.save(&path).unwrap();
         let loaded = ComponentParametersConfig::load(&path).unwrap();
         assert_eq!(loaded.get("@test/example"), config.get("@test/example"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn shell_config_round_trips_without_touching_siblings() {
+        let dir = std::env::temp_dir().join(format!(
+            "sakanacode-shell-config-{}",
+            std::process::id()
+        ));
+        let path = dir.join("config.toml");
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "[runtime.context]\nauto_compact_tokens = 16384\n").unwrap();
+
+        let cfg = ShellConfig {
+            backend: ShellBackend::Zish,
+            path: Some(PathBuf::from("/usr/local/bin/zish")),
+            trace_path: Some(PathBuf::from("/tmp/sakana-zish-trace.jsonl")),
+        };
+        cfg.save(&path).unwrap();
+
+        let loaded = ShellConfig::load(&path).unwrap();
+        assert_eq!(loaded, cfg);
+        assert_eq!(loaded.binary(), "/usr/local/bin/zish");
+        assert_eq!(
+            ContextConfig::load(&path).unwrap().auto_compact_tokens,
+            Some(16384)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

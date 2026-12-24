@@ -1,5 +1,7 @@
-//! `@std/shell` — `bash`, run under the session's OS sandbox.
+//! `@std/shell` — `bash` or `zish`, run under the session's OS sandbox.
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 mod shell_env;
 
@@ -16,6 +18,7 @@ use crate::constants::tool::CAPTURE_MAX_BYTES;
 use crate::ioutils::read_capped;
 use crate::ioutils::OutputSink;
 use crate::policy::Policy;
+use crate::project_config::{ShellBackend, ShellConfig};
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
 use crate::tools::macros::define_tool;
@@ -92,17 +95,38 @@ pub(super) async fn run(
     cancel: &tokio_util::sync::CancellationToken,
     sink: OutputSink<'_>,
 ) -> anyhow::Result<ToolOutput> {
+    let shell_cfg = ShellConfig::load_global();
+    run_with_config(&shell_cfg, policy, workdir, command, timeout, cancel, sink).await
+}
+
+pub(super) async fn run_with_config(
+    shell_cfg: &ShellConfig,
+    policy: &Policy,
+    workdir: &Path,
+    command: &str,
+    timeout: std::time::Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+    sink: OutputSink<'_>,
+) -> anyhow::Result<ToolOutput> {
     let started = std::time::Instant::now();
+    let trace_path = match shell_cfg.backend {
+        ShellBackend::Zish => shell_cfg.trace_path.as_deref(),
+        ShellBackend::Bash => None,
+    };
+    let start_offset = trace_path.map_or(0, trace_offset);
+    let effective_command = format_command(shell_cfg.backend, command, trace_path);
+    let binary = shell_cfg.binary();
+
     // kill_on_drop: if cancel wins the select, the run future drops the child
     // and the OS process is killed instead of leaking past the interrupt.
-    let mut child = sandboxed_bash(policy, workdir, command)
+    let mut child = sandboxed_shell(policy, workdir, &binary, &effective_command)
         .await?
         .current_dir(workdir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .context("spawn bash")?;
+        .with_context(|| format!("spawn {binary}"))?;
     // So is everything bash started: the sandbox makes bash lead its own
     // process group, killed whole when `tree` drops.
     let tree = ProcessTree::of(&child);
@@ -128,7 +152,12 @@ pub(super) async fn run(
         },
     };
     tree.release();
-    let code = status.code().unwrap_or(-1);
+    let trace = trace_path
+        .map(|p| read_trace_since(p, start_offset))
+        .transpose()
+        .unwrap_or_default()
+        .unwrap_or_default();
+    let code = trace.exit_code.or_else(|| status.code()).unwrap_or(-1);
     Ok(ToolOutput {
         // Line 1 must stay `exit code N`: cli's transcript replay parses it.
         // Line 2 is `elapsed N.Ns`, timed from spawn so sandbox setup counts.
@@ -144,9 +173,85 @@ pub(super) async fn run(
     })
 }
 
-/// `bash -c command` in `workdir` under the session's OS sandbox.
-async fn sandboxed_bash(policy: &Policy, workdir: &Path, command: &str) -> anyhow::Result<Command> {
-    let mut cmd = sandbox::command(policy, workdir, "bash")?;
+/// One record written by `zish` to `fd 3` JSONL trace output.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct ZishTraceRecord {
+    exit: Option<i32>,
+    ms: Option<u64>,
+}
+
+/// Summary of newly appended `fd 3` trace records for a single invocation.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+struct TraceSummary {
+    exit_code: Option<i32>,
+    duration_ms: Option<u64>,
+    records: usize,
+    malformed_lines: usize,
+}
+
+fn trace_offset(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn read_trace_since(path: &Path, start_offset: u64) -> std::io::Result<TraceSummary> {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TraceSummary::default()),
+        Err(e) => return Err(e),
+    };
+    file.seek(SeekFrom::Start(start_offset))?;
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)?;
+
+    let mut summary = TraceSummary::default();
+    for line in buf.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str::<ZishTraceRecord>(line) {
+            Ok(rec) => {
+                summary.records += 1;
+                if rec.exit.is_some() {
+                    summary.exit_code = rec.exit;
+                }
+                if let Some(ms) = rec.ms {
+                    summary.duration_ms = Some(summary.duration_ms.unwrap_or(0) + ms);
+                }
+            }
+            Err(_) => {
+                summary.malformed_lines += 1;
+            }
+        }
+    }
+    Ok(summary)
+}
+
+fn shell_quote_single(s: &str) -> String {
+    format!("'{}'", s.replace(''', "'\''"))
+}
+
+/// Format the command string passed to `-c`.
+///
+/// On Linux, `sandbox::linux::enter` invokes `close_range(3, u32::MAX, 0)`
+/// before exec'ing the confined shell, so inheriting a parent-opened `fd 3`
+/// does not survive the sandbox boundary. Opening `trace_path` inside the
+/// sandboxed shell via `3>>'<path>'` keeps `fd 3` attached to the trace file
+/// without bypassing confinement (D1).
+fn format_command(backend: ShellBackend, command: &str, trace_path: Option<&Path>) -> String {
+    match (backend, trace_path) {
+        (ShellBackend::Zish, Some(path)) => {
+            format!("{{ {command}
+}} 3>>{}", shell_quote_single(&path.to_string_lossy()))
+        }
+        _ => command.to_owned(),
+    }
+}
+
+/// `<program> -c command` in `workdir` under the session's OS sandbox.
+async fn sandboxed_shell(
+    policy: &Policy,
+    workdir: &Path,
+    program: &str,
+    command: &str,
+) -> anyhow::Result<Command> {
+    let mut cmd = sandbox::command(policy, workdir, program)?;
 
     // TODO: This is a very hacky way to check whether the code is running as a
     //       macOS app. We need a proper mechanism for passing runtime information
@@ -414,5 +519,47 @@ mod tests {
         ))
         .await
         .is_err());
+    }
+
+    #[test]
+    fn format_command_adds_fd3_redirect_only_for_zish_with_trace() {
+        let p = Path::new("/tmp/my 'trace'.jsonl");
+        assert_eq!(
+            format_command(ShellBackend::Bash, "echo hi", Some(p)),
+            "echo hi"
+        );
+        assert_eq!(
+            format_command(ShellBackend::Zish, "echo hi", None),
+            "echo hi"
+        );
+        assert_eq!(
+            format_command(ShellBackend::Zish, "echo hi", Some(p)),
+            "{ echo hi
+} 3>>'/tmp/my '\''trace'\''.jsonl'"
+        );
+    }
+
+    #[test]
+    fn trace_reads_only_new_offset_and_skips_malformed_lines() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let mut f = File::create(&path).unwrap();
+        writeln!(f, r#"{{"exit":1,"ms":5}}"#).unwrap();
+        let offset = trace_offset(&path);
+
+        writeln!(f, r#"{{"exit":0,"ms":12}}"#).unwrap();
+        writeln!(f, "not-json").unwrap();
+        let summary = read_trace_since(&path, offset).unwrap();
+        assert_eq!(
+            summary,
+            TraceSummary {
+                exit_code: Some(0),
+                duration_ms: Some(12),
+                records: 1,
+                malformed_lines: 1,
+            }
+        );
     }
 }
