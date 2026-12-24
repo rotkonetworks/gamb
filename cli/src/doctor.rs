@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::Result;
+use sakanacode_core::project_config::{ShellBackend, ShellConfig};
 use sakanacode_core::providers;
 
 use crate::cli::PermissionMode;
@@ -92,8 +93,48 @@ pub async fn run(
     }
     // Confined modes refuse every shell call on a host that cannot confine it:
     // `bash`, or `powershell` on Windows.
+    let shell_cfg = ShellConfig::load_global();
+    let shell_bin = shell_cfg.binary();
+    let shell_found = find_on_path(&shell_bin);
+    report!(
+        "  shell      {} ({})",
+        match shell_cfg.backend {
+            ShellBackend::Bash => "bash",
+            ShellBackend::Zish => "zish",
+        },
+        if let Some(p) = &shell_found {
+            p.display().to_string()
+        } else {
+            format!("NOT FOUND: {shell_bin}")
+        }
+    );
+    if let Some(trace) = &shell_cfg.trace_path {
+        report!("  trace      {}", trace.display());
+    }
+    match std::env::var_os("ZISH_FEAT_PATH") {
+        Some(val) if !val.is_empty() => {
+            report!("  feat path  {}", Path::new(&val).display());
+        }
+        _ => report!("  feat path  unset (ZISH_FEAT_PATH)"),
+    }
+    let py_bins: Vec<&str> = ["python", "python3", "uvx", "pipx"]
+        .into_iter()
+        .filter(|name| find_on_path(name).is_some())
+        .collect();
+    if py_bins.is_empty() {
+        report!("  zero-py    clean (no python/python3/uvx/pipx on PATH)");
+    } else {
+        report!(
+            "  zero-py    present on PATH: {} (blocked only by policy/guard)",
+            py_bins.join(", ")
+        );
+    }
     if mode != PermissionMode::FullAccess {
-        let shell = if cfg!(windows) { "powershell" } else { "bash" };
+        let shell = if cfg!(windows) {
+            "powershell"
+        } else {
+            shell_bin.as_str()
+        };
         let policy = spawn::policy_for(mode, cwd, allow_network);
         match sakanacode_core::sandbox::backend(&policy, cwd).await {
             Ok(backend) => report!("             enforced by {backend}"),
@@ -119,4 +160,19 @@ pub async fn run(
     }
     anyhow::ensure!(has_key, "no API key configured (run `sakana login`)");
     engine_check.map(drop)
+}
+
+fn find_on_path(program: &str) -> Option<std::path::PathBuf> {
+    let candidate = Path::new(program);
+    if candidate.is_absolute() || candidate.components().count() > 1 {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let full = dir.join(program);
+        if full.is_file() {
+            return Some(full);
+        }
+    }
+    None
 }

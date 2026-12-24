@@ -1,0 +1,37 @@
+[package]
+name = "no_python_guard"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Sakana Code WASM middleware: nudge agents off Python onto zish feats."
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wit-bindgen-rt = { version = "0.44", features = ["bitflags"] }
+
+[package.metadata.component]
+package = "sakanacode:no-python-guard"
+
+[package.metadata.component.target]
+path = "wit"
+world = "middleware-module"
+
+[package.metadata.component.target.dependencies]
+"wasi:cli" = { path = "wit/deps/cli.wit" }
+"wasi:http" = { path = "wit/deps/http.wit" }
+"wasi:io" = { path = "wit/deps/io.wit" }
+"wasi:clocks" = { path = "wit/deps/clocks.wit" }
+"wasi:filesystem" = { path = "wit/deps/filesystem.wit" }
+"wasi:sockets" = { path = "wit/deps/sockets.wit" }
+"wasi:random" = { path = "wit/deps/random.wit" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

@@ -1,0 +1,27 @@
+name = "@std/no-python-guard"
+version = "0.1.0"
+description = "Blocks agent-invoked Python commands in shell calls and redirects to terse zish feats (UX hygiene, not a security boundary)."
+kind = "middleware.wasm_module"
+api_version = "1.0.0"
+source = "./no_python_guard.wasm"
+trust = "sandboxed-runtime"
+
+priority = -90
+
+[links]
+wasi = false
+
+[contributes]
+hooks = ["tool.before_execute"]
+
+[permissions]
+middleware_actions = ["tool.decision"]
+
+[parameters]
+shell_tools = ["bash", "zish"]
+blocked_binaries = ["python", "python3", "pip", "pip3", "uv", "uvx", "pipx", "pytest"]
+
+[limits]
+timeout_ms = 500
+memory_mb = 16
+max_output_bytes = 8192
