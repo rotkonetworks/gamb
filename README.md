@@ -1,98 +1,54 @@
-# Sakana Code
+# gamb
 
-<a href="https://sakana.ai/"><img src="https://img.shields.io/badge/by%20sakana.ai-E10600" alt="by sakana.ai" /></a>
-<a href="https://crates.io/crates/sakanacode"><img src="https://img.shields.io/crates/v/sakanacode?label=crates.io%20(cli)" alt="sakanacode on crates.io" /></a>
-<a href="https://crates.io/crates/sakanacode-core"><img src="https://img.shields.io/crates/v/sakanacode-core?label=crates.io%20(core)" alt="sakanacode-core on crates.io" /></a>
-<a href="https://crates.io/crates/sakanacode-sdk"><img src="https://img.shields.io/crates/v/sakanacode-sdk?label=crates.io%20(sdk)" alt="sakanacode-sdk on crates.io" /></a>
-<a href="https://github.com/SakanaAI/SakanaCode/blob/main/LICENSE"><img src="https://img.shields.io/github/license/SakanaAI/SakanaCode" alt="license file" /></a>
+Local, zero-Python coding & ensemble agent harness pairing OS-level sandboxing
+(`bwrap` + Landlock + seccomp) with [`zish`](https://github.com/rotkonetworks/zish)
+as the single shell and feat runtime.
 
-<p align="center">
-  <img src="assets/logo.png" alt="Sakana Code" width="128" />
-</p>
+Forked from [`SakanaAI/SakanaCode`](https://github.com/SakanaAI/SakanaCode)
+(Apache-2.0). Cloud routing and proprietary Sakana services are not used.
 
-<p align="center">
-  <a href="#install">install</a> · <a href="#documentation">docs</a> · <a href="core/README.md">core/</a> · <a href="cli/README.md">cli/</a> 
-</p>
+## What's inside
 
-An open-source coding agent built for extensibility. This repository contains 
-the `sakana` CLI and the `sakanacode-core` Rust library.
+- **OS armor (single authority layer):** `bwrap` + Landlock + seccomp wraps
+  `zish` directly; host-opened trace fd (`fd 3`) flows read-only into `zish`.
+- **Local OSS inference wire:** OpenAI `/v1/chat/completions` backend,
+  loopback-only context discovery (`llama-server`, `ollama`, `vllm`, `sglang`),
+  short loopback retries, malformed-arg JSON repair, and client-side
+  `[runtime.roles.*]` routing (`main`, `worker`, `critic`, `compact`, `title`).
+- **Zero-Python policy:** `@std/no-python-guard` blocks client-side
+  `python`/`pip`/`uv`/`pytest` calls and redirects to `zish` feats (`fq`, `rg`,
+  `outline`, `pk`, `spill`, `digest`, `bus`, `ask`, `fuse`, `mem`, `verify`).
+- **KV-cache hygiene:** Frozen system prompt prefix + byte-stable
+  `FROZEN_FEAT_INDEX`, with workspace-local `.zish/feats/` appended only at the tail.
+- **File-backed fleet & memory:** Shared `~/.zish/ensembles/*.toml` manifests,
+  append-only `bus` tailer with hop-limit storm breaker, `ask_queue` human
+  escalation inbox, `fleet_scheduler` with `max_running` slot gating and
+  pre-wake budget checks, bounded fail-loud `USER.md`/`MEMORY.md`, and derived
+  SQLite FTS5 `memory_index`.
+- **Durability & safety primitives:** Durable-before-external `effect_journal`
+  (`unknown` on crash recovery), `AgentMode::{Plan, Build}` gate + shell-free
+  git snapshot argv helpers, `sidecars`, `skill_gate`, `remote_exec`, and
+  `gateway`.
 
-<p align="center">
-  <img src="assets/cli.png" alt="Sakana Code terminal with the prompt: Create a realistic, interactive 3D school of fish in Three.js." width="640" />
-</p>
-
-## Install
-
-### CLI from official releases (macOS, Linux)
-
-```sh
-curl -fsSL https://dl.code.sakana.ai/cli/install.sh | sh
-```
-
-(This installer requires `curl`, `tar`, `gzip`, `mktemp` and `sha256sum` (or 
-`shasum`) to be installed.)
-
-Then sign in and start a session:
+## Build & test
 
 ```sh
-sakana login
-sakana
+# Copy WIT bindings for @std/no-python-guard
+cp -r std_modules/read_before_write/wit std_modules/no_python_guard/wit
+(cd std_modules/no_python_guard && cargo component build --release)
+
+# Run core tests
+cargo test --manifest-path core/Cargo.toml
 ```
 
-On a headless or SSH host, `sakana login --manual` accepts a pasted API key;
-setting `SAKANA_API_KEY` skips the login step entirely.
+## Quick config
 
-The installer places `sakana` in `~/.local/bin` and adds that directory to
-your shell's PATH. The installed CLI keeps itself up to date; see
-[Updates](cli/README.md#updates). `sakana doctor` reports whether this machine
-can enforce the sandbox (on Linux, Landlock on kernel 6.2+; bubblewrap is used
-for extra protection when available).
-
-### CLI from crates.io
-
-```sh
-cargo install sakanacode
-```
-
-### Build CLI from source
-
-See [cli/README.md](cli/README.md).
-
-### Desktop app from official releases (macOS)
-
-For official desktop app builds based on this core, see <https://sakana.ai/code>.
-
-## Documentation
-
-- **[User Guide (English)](docs/USER_GUIDE.md#2-interactive-cli-sakana-tui) / [ユーザーガイド (日本語)](docs/USER_GUIDE_JA.md#2-対話型-clisakana-tui):** Setup, interactive CLI, headless scripting, permissions, and configuration.
-- **[CLI Reference](cli/README.md):** Commands, slash commands, keybindings, and headless flags.
-- **[Core library](core/README.md):** Rust API, build and test instructions, and TypeScript bindings.
-
-## Support & contributing
-
-- **[Support](SUPPORT.md):** Usage questions, bug reports, and where to get help.
-- **Contributing Guide:** [English](CONTRIBUTING.md) | [日本語](CONTRIBUTING_JA.md)
-
-## Product status
-
-The Sakana Code core library and CLI are experimental software
-from Sakana AI K.K. Features may change, and we do not guarantee support
-response times or a fixed release schedule.
-
-Sakana CodeのコアライブラリおよびCLIは、Sakana AI株式会社による実験的なソフトウェア（Experimental Software）です。機能は予告なく変更される場合があり、サポートの応答時間や一定のリリーススケジュールを保証するものではありません。
-
-## Legal & Policies
-
-- **Privacy Policy:** [English](PRIVACY_POLICY.md) | [日本語](PRIVACY_POLICY_JA.md)
-- **Security Policy:** [English](SECURITY.md) | [日本語](SECURITY_JA.md)
+See [`examples/local-zish.config.toml`](examples/local-zish.config.toml) and
+model profiles in [`examples/profiles/`](examples/profiles/).
 
 ## License
 
-Copyright 2026 Sakana AI K.K. First-party code in this repository is licensed
-under the [Apache License, Version 2.0](LICENSE). Third-party code and assets
-keep their own licenses.
-
-The copied Wasmtime WIT files retain their
-[upstream license](core/third_party/wasmtime-wasi-http-46.0.1_wit/LICENSE).
-With our official binary build, running `sakana show-third-party-licenses`
-displays the license terms of all dependent software packages.
+First-party code is licensed under the [Apache License, Version 2.0](LICENSE).
+Original work Copyright 2026 Sakana AI K.K.; third-party code and assets
+(including `core/third_party/wasmtime-wasi-http-46.0.1_wit/LICENSE`) retain
+their own licenses.
