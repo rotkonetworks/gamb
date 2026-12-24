@@ -1,0 +1,23 @@
+# Local OSS + zish zero-Python profile for SakanaCode.
+# Copy to $SAKANA_HOME/config.toml (default: ~/.sakana/config.toml).
+
+[runtime.shell]
+backend = "zish"
+path = "zish"
+trace_path = "/tmp/sakana-zish-trace.jsonl"
+
+[runtime.client]
+web_search = false
+
+[runtime.context]
+# Scale down from 272k cloud default to match your local llama-server/ollama n_ctx.
+auto_compact_tokens = 12000
+
+[runtime.middleware_activation.modules]
+# Kill hidden pragma comment tax on local OSS models.
+"@std/session-title" = false
+"@std/no-python-guard" = true
+
+[runtime.component_parameters.components."@std/output-limit"]
+# Keep head+tail tight on 8k-32k local KV caches (~1.5k tokens).
+max_bytes = 6144

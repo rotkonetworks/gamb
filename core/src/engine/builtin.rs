@@ -141,12 +141,30 @@ pub async fn run_turn(
         // tool calls at once. To prevent potential conflicts, the system prompt should
         // explicitly address this possibility.
         let cancelled = cancel.is_cancelled();
-        let batch = calls.into_iter().map(|call| async move {
-            if cancelled {
-                session.record(Message::tool_result(call.id, "tool call aborted"));
-            } else {
-                // A tool failure is already rendered into the result it records.
-                let _ = session.call_tool(id, call, cancel).await;
+        let mut path_locks: std::collections::HashMap<
+            String,
+            std::sync::Arc<tokio::sync::Mutex<()>>,
+        > = std::collections::HashMap::new();
+        for call in &calls {
+            if let Some(p) = mutating_tool_path(call) {
+                path_locks
+                    .entry(p)
+                    .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
+            }
+        }
+        let batch = calls.into_iter().map(|call| {
+            let lock = mutating_tool_path(&call).and_then(|p| path_locks.get(&p).cloned());
+            async move {
+                if cancelled {
+                    session.record(Message::tool_result(call.id, "tool call aborted"));
+                } else {
+                    let _guard = match lock {
+                        Some(ref m) => Some(m.lock().await),
+                        None => None,
+                    };
+                    // A tool failure is already rendered into the result it records.
+                    let _ = session.call_tool(id, call, cancel).await;
+                }
             }
         });
         futures::future::join_all(batch).await;
@@ -163,6 +181,22 @@ pub async fn run_turn(
     } else {
         session.finish_turn_completed(id).await;
     }
+}
+
+
+/// Return the target file path for mutating file tools so concurrent calls
+/// targeting the same path serialize cleanly instead of racing.
+fn mutating_tool_path(call: &crate::client::protocol::ToolCall) -> Option<String> {
+    let name = call.function.name.as_str();
+    if !matches!(name, "write_file" | "edit_file" | "hashline_edit") {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(&call.function.arguments).ok()?;
+    val.get("path")
+        .or_else(|| val.get("file_path"))
+        .or_else(|| val.get("filename"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
