@@ -46,6 +46,7 @@ pub mod agent;
 pub mod ask_queue;
 pub mod bus_tail;
 pub mod fleet;
+pub mod memory_index;
 pub mod attachments;
 pub mod client;
 pub mod constants;
