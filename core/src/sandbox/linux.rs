@@ -198,12 +198,25 @@ pub fn enter<I: Iterator<Item = OsString>>(mut args: I) -> io::Result<()> {
     }
     let descriptor = |arg: Option<OsString>| -> Option<RawFd> { arg?.to_str()?.parse().ok() };
     let (ruleset, environment) = (descriptor(args.next()), descriptor(args.next()));
-    let (Some(ruleset), Some(environment), Some(program)) = (ruleset, environment, args.next())
+    let (Some(ruleset), Some(environment), mut next_arg) = (ruleset, environment, args.next())
     else {
         return Err(io::Error::other(
             "the sandbox's inner step takes a ruleset, an environment and a command",
         ));
     };
+    // Optional `--trace-fd=<n>`: host-opened private trace pipe/file preserved
+    // solely as fd 3 so `zish/src/trace.zig` can relocate it via F_DUPFD_CLOEXEC.
+    let trace_fd: Option<RawFd> = next_arg
+        .to_str()
+        .and_then(|s| s.strip_prefix("--trace-fd="))
+        .and_then(|s| s.parse().ok())
+        .filter(|&fd| fd >= 3);
+    if trace_fd.is_some() {
+        next_arg = args.next().ok_or_else(|| {
+            io::Error::other("missing command after --trace-fd")
+        })?;
+    }
+    let program = next_arg;
     // SAFETY: both calls only read their arguments. The kernel refuses an
     // unprivileged caller that has not set no_new_privs.
     let refused = unsafe {
@@ -223,7 +236,20 @@ pub fn enter<I: Iterator<Item = OsString>>(mut args: I) -> io::Result<()> {
     // The command starts with the standard descriptors only: not the ruleset,
     // and not this program's own image.
     // SAFETY: nothing here uses a descriptor above 2 again.
-    if unsafe { libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0) } != 0 {
+    let close_from: libc::c_uint = if let Some(fd) = trace_fd {
+        if fd != 3 {
+            // `dup2` clears FD_CLOEXEC on fd 3 so zish's trace.init() sees it.
+            if unsafe { libc::dup2(fd, 3) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        } else if unsafe { libc::fcntl(3, libc::F_SETFD, 0) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        4
+    } else {
+        3
+    };
+    if unsafe { libc::syscall(libc::SYS_close_range, close_from, libc::c_uint::MAX, 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
     // `NAME=value` entries; a name may start with `=`, as std reads them.

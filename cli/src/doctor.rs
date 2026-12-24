@@ -108,6 +108,20 @@ pub async fn run(
             format!("NOT FOUND: {shell_bin}")
         }
     );
+    if shell_cfg.backend == ShellBackend::Zish {
+        if let Some(probe) = probe_zish_version_json(&shell_bin) {
+            report!(
+                "  zish cap   v{} ({}, proto {}) [{}]",
+                probe.version,
+                probe.build,
+                probe.protocol,
+                probe.features.join(",")
+            );
+            if probe.build == "ReleaseFast" {
+                report!("             WARN: ReleaseFast disables bounds/overflow checks; prefer ReleaseSafe");
+            }
+        }
+    }
     if let Some(trace) = &shell_cfg.trace_path {
         report!("  trace      {}", trace.display());
     }
@@ -175,4 +189,27 @@ fn find_on_path(program: &str) -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+#[derive(serde::Deserialize)]
+struct ZishVersionInfo {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    build: String,
+    #[serde(default)]
+    protocol: u32,
+    #[serde(default)]
+    features: Vec<String>,
+}
+
+fn probe_zish_version_json(bin: &str) -> Option<ZishVersionInfo> {
+    let out = std::process::Command::new(bin)
+        .args(["--version", "--json"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
 }

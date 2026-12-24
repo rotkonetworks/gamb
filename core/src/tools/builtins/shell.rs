@@ -173,11 +173,24 @@ pub(super) async fn run_with_config(
     })
 }
 
-/// One record written by `zish` to `fd 3` JSONL trace output.
+/// One record written by `zish/src/trace.zig` to `fd 3` JSONL trace output.
+///
+/// Note: `sandbox` reflects `zish`'s *inner* `--profile` only; under D1
+/// (SakanaCode owns the outer OS sandbox) it reads `"none"`, so the host must
+/// record its own outer `Policy` rather than trusting this field for attestation.
 #[derive(Debug, Clone, serde::Deserialize)]
+#[allow(dead_code)]
 struct ZishTraceRecord {
+    #[serde(default)]
+    ts: Option<i64>,
+    #[serde(default)]
+    cmd: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
     exit: Option<i32>,
     ms: Option<u64>,
+    #[serde(default)]
+    sandbox: Option<String>,
 }
 
 /// Summary of newly appended `fd 3` trace records for a single invocation.
@@ -223,25 +236,17 @@ fn read_trace_since(path: &Path, start_offset: u64) -> std::io::Result<TraceSumm
     Ok(summary)
 }
 
-fn shell_quote_single(s: &str) -> String {
-    format!("'{}'", s.replace(''', "'\''"))
-}
-
-/// Format the command string passed to `-c`.
+/// Pass the command through unmodified.
 ///
-/// On Linux, `sandbox::linux::enter` invokes `close_range(3, u32::MAX, 0)`
-/// before exec'ing the confined shell, so inheriting a parent-opened `fd 3`
-/// does not survive the sandbox boundary. Opening `trace_path` inside the
-/// sandboxed shell via `3>>'<path>'` keeps `fd 3` attached to the trace file
-/// without bypassing confinement (D1).
-fn format_command(backend: ShellBackend, command: &str, trace_path: Option<&Path>) -> String {
-    match (backend, trace_path) {
-        (ShellBackend::Zish, Some(path)) => {
-            format!("{{ {command}
-}} 3>>{}", shell_quote_single(&path.to_string_lossy()))
-        }
-        _ => command.to_owned(),
-    }
+/// Never append `3>>'<trace_path>'` inside the guest command: `zish/src/trace.zig`
+/// probes `fd 3` **once at startup** in `main.zig` and relocates it via
+/// `F_DUPFD_CLOEXEC` to prevent child commands from spoofing records. Appending
+/// `3>>` to `-c` would both hide the channel from `trace.init()` and expose it
+/// as a forgeable fd to the untrusted child. Instead, preserve the host-opened
+/// `trace_fd` across `sandbox::linux::enter` via `dup2(fd, 3)` before
+/// `close_range(4, u32::MAX, 0)`.
+fn format_command(_backend: ShellBackend, command: &str, _trace_path: Option<&Path>) -> String {
+    command.to_owned()
 }
 
 /// `<program> -c command` in `workdir` under the session's OS sandbox.
@@ -522,21 +527,11 @@ mod tests {
     }
 
     #[test]
-    fn format_command_adds_fd3_redirect_only_for_zish_with_trace() {
-        let p = Path::new("/tmp/my 'trace'.jsonl");
-        assert_eq!(
-            format_command(ShellBackend::Bash, "echo hi", Some(p)),
-            "echo hi"
-        );
-        assert_eq!(
-            format_command(ShellBackend::Zish, "echo hi", None),
-            "echo hi"
-        );
-        assert_eq!(
-            format_command(ShellBackend::Zish, "echo hi", Some(p)),
-            "{ echo hi
-} 3>>'/tmp/my '\''trace'\''.jsonl'"
-        );
+    fn format_command_never_injects_forgeable_fd3_redirect() {
+        let p = Path::new("/tmp/trace.jsonl");
+        assert_eq!(format_command(ShellBackend::Bash, "echo hi", Some(p)), "echo hi");
+        assert_eq!(format_command(ShellBackend::Zish, "echo hi", Some(p)), "echo hi");
+        assert_eq!(format_command(ShellBackend::Zish, "echo hi", None), "echo hi");
     }
 
     #[test]
