@@ -1,0 +1,25 @@
+# Local OSS profile: GLM-4.x (16k-32k ctx)
+[runtime.shell]
+backend = "zish"
+path = "zish"
+trace_path = "/tmp/sakana-zish-trace.jsonl"
+
+[runtime.client]
+web_search = false
+
+[runtime.context]
+auto_compact_tokens = 16000
+
+[runtime.middleware_activation.modules]
+"@std/session-title" = false
+"@std/no-python-guard" = true
+
+[runtime.component_parameters.components."@std/output-limit"]
+max_bytes = 4096
+
+[runtime.tool_activation.modules]
+"@std/edit-file" = true
+"@std/apply-patch" = false
+
+# Recommended client RequestOptions:
+# wire_api = "chat_completions", temperature = 0.2, min_p = 0.05, cache_prompt = true

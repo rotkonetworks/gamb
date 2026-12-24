@@ -1,0 +1,27 @@
+# Local OSS profile: Qwen3 / Qwen3-Coder (32k ctx, thinking enabled)
+[runtime.shell]
+backend = "zish"
+path = "zish"
+trace_path = "/tmp/sakana-zish-trace.jsonl"
+
+[runtime.client]
+web_search = false
+
+[runtime.context]
+auto_compact_tokens = 24000
+
+[runtime.middleware_activation.modules]
+"@std/session-title" = false
+"@std/no-python-guard" = true
+
+[runtime.component_parameters.components."@std/output-limit"]
+max_bytes = 6144
+
+# Single edit dialect: edit_file only
+[runtime.tool_activation.modules]
+"@std/edit-file" = true
+"@std/apply-patch" = false
+
+# Recommended client RequestOptions:
+# wire_api = "chat_completions", temperature = 0.2, top_p = 0.9, cache_prompt = true
+# chat_template_kwargs = { enable_thinking = true }
