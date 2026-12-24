@@ -122,10 +122,56 @@ pub fn enter() -> std::io::Result<()> {
 /// `env_remove` and `env_clear` take nothing inherited (a secret) away from
 /// `program`: its environment is saved here and restored inside the sandbox.
 pub fn command(policy: &Policy, cwd: &Path, program: &str) -> anyhow::Result<Command> {
+    #[cfg(target_os = "linux")]
+    return command_with_trace_fd(policy, cwd, program, None);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut cmd = if policy.is_unrestricted() {
+            Command::new(program)
+        } else {
+            confine(policy, dirs::home_dir().as_deref(), cwd, program)?
+        };
+        cmd.current_dir(cwd);
+        detach_from_terminal(&mut cmd);
+        for key in providers::api_key_envs() {
+            cmd.env_remove(key);
+        }
+        Ok(cmd)
+    }
+}
+
+/// Like [`command`], but hands one host-opened `trace_fd` to the confined
+/// child as `fd 3` so `zish/src/trace.zig` can relocate it via
+/// `F_DUPFD_CLOEXEC`.
+#[cfg(target_os = "linux")]
+pub fn command_with_trace_fd(
+    policy: &Policy,
+    cwd: &Path,
+    program: &str,
+    trace_fd: Option<std::os::fd::OwnedFd>,
+) -> anyhow::Result<Command> {
+    use std::os::fd::AsRawFd as _;
     let mut cmd = if policy.is_unrestricted() {
-        Command::new(program)
+        let mut c = Command::new(program);
+        if let Some(tf) = trace_fd {
+            // SAFETY: async-signal-safe dup2/fcntl only.
+            unsafe {
+                c.pre_exec(move || {
+                    let fd = tf.as_raw_fd();
+                    if fd != 3 {
+                        if libc::dup2(fd, 3) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    } else if libc::fcntl(3, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        c
     } else {
-        confine(policy, dirs::home_dir().as_deref(), cwd, program)?
+        linux::confine_with_trace(policy, dirs::home_dir().as_deref(), cwd, program, trace_fd)?
     };
     cmd.current_dir(cwd);
     detach_from_terminal(&mut cmd);

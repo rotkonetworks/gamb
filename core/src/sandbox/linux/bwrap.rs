@@ -170,6 +170,7 @@ pub fn confine(
     cwd: &Path,
     interop: Option<&Path>,
     ruleset: OwnedFd,
+    trace_fd: Option<OwnedFd>,
     program: &str,
 ) -> io::Result<Command> {
     if !ENTERS.load(Ordering::Relaxed) {
@@ -203,9 +204,15 @@ pub fn confine(
         .arg(format!("/proc/self/fd/{}", image.as_raw_fd()))
         .arg(INNER_STEP)
         .arg(ruleset.as_raw_fd().to_string())
-        .arg(environment.as_raw_fd().to_string())
-        .arg(program);
+        .arg(environment.as_raw_fd().to_string());
+    if let Some(ref tf) = trace_fd {
+        launch.arg(format!("--trace-fd={}", tf.as_raw_fd()));
+    }
+    launch.arg(program);
     held.extend([image.into(), ruleset, environment.into()]);
+    if let Some(tf) = trace_fd {
+        held.push(tf);
+    }
     // SAFETY: async-signal-safe syscalls on descriptors the closure owns.
     unsafe {
         launch.pre_exec(move || {

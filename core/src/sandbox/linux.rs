@@ -135,15 +135,28 @@ pub fn confine(
     cwd: &Path,
     program: &str,
 ) -> anyhow::Result<Command> {
+    confine_with_trace(policy, home, cwd, program, None)
+}
+
+/// Like [`confine`], but preserves one host-opened `trace_fd` solely as `fd 3`
+/// inside the confined child so `zish/src/trace.zig` can relocate it via
+/// `F_DUPFD_CLOEXEC`.
+pub fn confine_with_trace(
+    policy: &Policy,
+    home: Option<&Path>,
+    cwd: &Path,
+    program: &str,
+    trace_fd: Option<OwnedFd>,
+) -> anyhow::Result<Command> {
     let ruleset = landlock::ruleset(policy, home)?;
     match backend(policy).context("refusing to run: cannot check the sandbox")? {
-        Backend::Landlock | Backend::Exposed(_) => landlocked(policy, ruleset, program),
+        Backend::Landlock | Backend::Exposed(_) => landlocked(policy, ruleset, program, trace_fd),
         Backend::Bwrap(interop) => {
             // No descriptor: this kernel has no Landlock, and nothing would
             // be enforced.
             let ruleset =
                 Option::<OwnedFd>::from(ruleset).context("no Landlock ruleset was made")?;
-            bwrap::confine(policy, cwd, interop.as_deref(), ruleset, program)
+            bwrap::confine(policy, cwd, interop.as_deref(), ruleset, trace_fd, program)
                 .context("refusing to run: cannot build the sandbox")
         }
         Backend::Refused(why) => {
@@ -157,7 +170,9 @@ fn landlocked(
     policy: &Policy,
     ruleset: ::landlock::RulesetCreated,
     program: &str,
+    trace_fd: Option<OwnedFd>,
 ) -> anyhow::Result<Command> {
+    use std::os::fd::AsRawFd as _;
     let mut ruleset = Some(ruleset);
     let network = (!policy.allows_network())
         .then(seccomp::network_filter)
@@ -181,6 +196,16 @@ fn landlocked(
                         .and_then(io::Error::raw_os_error);
                     errno.map_or_else(|| io::Error::other(e), io::Error::from_raw_os_error)
                 })?;
+            }
+            if let Some(ref tf) = trace_fd {
+                let fd = tf.as_raw_fd();
+                if fd != 3 {
+                    if libc::dup2(fd, 3) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                } else if libc::fcntl(3, libc::F_SETFD, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });

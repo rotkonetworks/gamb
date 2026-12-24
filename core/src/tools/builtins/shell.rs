@@ -117,9 +117,10 @@ pub(super) async fn run_with_config(
     let effective_command = format_command(shell_cfg.backend, command, trace_path);
     let binary = shell_cfg.binary();
 
+    let trace_fd = open_trace_fd(trace_path);
     // kill_on_drop: if cancel wins the select, the run future drops the child
     // and the OS process is killed instead of leaking past the interrupt.
-    let mut child = sandboxed_shell(policy, workdir, &binary, &effective_command)
+    let mut child = sandboxed_shell(policy, workdir, &binary, &effective_command, trace_fd)
         .await?
         .current_dir(workdir)
         .stdout(Stdio::piped())
@@ -250,12 +251,36 @@ fn format_command(_backend: ShellBackend, command: &str, _trace_path: Option<&Pa
 }
 
 /// `<program> -c command` in `workdir` under the session's OS sandbox.
+#[cfg(target_os = "linux")]
+fn open_trace_fd(trace_path: Option<&Path>) -> Option<std::os::fd::OwnedFd> {
+    let path = trace_path?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+        .map(std::os::fd::OwnedFd::from)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_trace_fd(_trace_path: Option<&Path>) -> Option<()> {
+    None
+}
+
 async fn sandboxed_shell(
     policy: &Policy,
     workdir: &Path,
     program: &str,
     command: &str,
+    #[cfg(target_os = "linux")] trace_fd: Option<std::os::fd::OwnedFd>,
+    #[cfg(not(target_os = "linux"))] _trace_fd: Option<()>,
 ) -> anyhow::Result<Command> {
+    #[cfg(target_os = "linux")]
+    let mut cmd = sandbox::command_with_trace_fd(policy, workdir, program, trace_fd)?;
+    #[cfg(not(target_os = "linux"))]
     let mut cmd = sandbox::command(policy, workdir, program)?;
 
     // TODO: This is a very hacky way to check whether the code is running as a
