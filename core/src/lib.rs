@@ -47,6 +47,7 @@ pub mod ask_queue;
 pub mod bus_tail;
 pub mod fleet;
 pub mod memory_index;
+pub mod zish_feats;
 pub mod attachments;
 pub mod client;
 pub mod constants;

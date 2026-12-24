@@ -110,6 +110,12 @@ impl ToolSpec {
         }
     }
 
+    pub(crate) fn set_description(&mut self, description: String) {
+        match self {
+            Self::Function(f) => f.description = description,
+        }
+    }
+
     /// Extract summary for middleware invocation.
     pub(crate) fn to_summary(&self) -> ToolDefinitionSummary {
         ToolDefinitionSummary::new(self.name())

@@ -39,8 +39,13 @@ impl BuiltinModule for ShellModule {
     }
 
     fn tools(&self) -> Vec<(ToolSpec, Arc<ToolImpl>, Vec<ToolCapability>)> {
+        let mut spec = bash_spec();
+        if ShellConfig::load_global().backend == ShellBackend::Zish {
+            let augmented = crate::zish_feats::augment_shell_description(spec.description());
+            spec.set_description(augmented);
+        }
         vec![(
-            bash_spec(),
+            spec,
             ToolImpl::from_async_fn(bash),
             vec![ToolCapability::ProcessExec],
         )]
