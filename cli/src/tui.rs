@@ -43,8 +43,8 @@ use crate::spawn::ClientSettings;
 fn client(settings: &ClientSettings) -> Result<LlmClient> {
     Ok(settings
         .client()?
-        .with_metadata([("client", "Sakana Code")])
-        .with_client_name(&format!("sakana-code-cli/{}", crate::update::VERSION))
+        .with_metadata([("client", "gamb")])
+        .with_client_name(&format!("gamb-cli/{}", crate::update::VERSION))
         .with_retry())
 }
 

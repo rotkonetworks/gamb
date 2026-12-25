@@ -202,12 +202,12 @@ impl App {
                 "ctrl+c again to quit"
             } else {
                 [
-                    "Ask Sakana Code  ·  enter send  ·  ctrl+c quit",
-                    "Ask Sakana Code  ·  enter send",
+                    "Ask gamb  ·  enter send  ·  ctrl+c quit",
+                    "Ask gamb  ·  enter send",
                 ]
                 .into_iter()
                 .find(|hint| 2 + ui::cols(hint) <= area.width as usize)
-                .unwrap_or("Ask Sakana Code")
+                .unwrap_or("Ask gamb")
             };
             Paragraph::new(Line::from(vec![
                 caret,
@@ -307,7 +307,7 @@ fn update_notice(status: &Status, short: bool) -> Line<'static> {
             )];
             if !short {
                 spans.push(Span::styled(
-                    format!(" {dot} sakana update"),
+                    format!(" {dot} gamb update"),
                     Style::default().fg(theme::dim()),
                 ));
             }
@@ -447,7 +447,7 @@ mod tests {
         assert_eq!(
             rows(wide),
             (
-                "› Ask Sakana Code  ·  enter send  ·  ctrl+c quit".into(),
+                "› Ask gamb  ·  enter send  ·  ctrl+c quit".into(),
                 full_status.clone()
             )
         );
@@ -463,14 +463,16 @@ mod tests {
             status.ends_with("(feat/tui) · workspace-write"),
             "then the hint goes: {status:?}"
         );
-        let (hint, status) = rows(44);
-        assert_eq!(hint, "› Ask Sakana Code  ·  enter send");
+        let (hint, _) = rows(37);
+        assert_eq!(hint, "› Ask gamb  ·  enter send");
+        let (_, status) = rows(44);
         assert!(
             status.contains('…') && status.ends_with("71afa2 · workspace-write"),
             "{status:?}"
         );
-        let (hint, status) = rows(30);
-        assert_eq!(hint, "› Ask Sakana Code");
+        let (hint, _) = rows(23);
+        assert_eq!(hint, "› Ask gamb");
+        let (_, status) = rows(30);
         assert!(
             !status.contains("71afa2") && status.ends_with("· workspace-write"),
             "{status:?}"

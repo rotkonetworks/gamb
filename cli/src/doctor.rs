@@ -1,4 +1,4 @@
-//! `sakana doctor` — the effective configuration and auth state, as a
+//! `gamb doctor` — the effective configuration and auth state, as a
 //! preflight check.
 
 use std::io::{self, Write};
@@ -47,7 +47,7 @@ pub async fn run(
         };
     }
 
-    report!("sakana doctor");
+    report!("gamb doctor");
     report!("  version    {}", crate::update::VERSION);
     report!("  install    {}", crate::update::describe());
     report!("  cwd        {}", cwd.display());
@@ -63,8 +63,10 @@ pub async fn run(
             } else {
                 "found (login)"
             }
+        } else if providers::active().is_loopback() {
+            "not required (local)"
         } else {
-            "MISSING — run `sakana login`"
+            "MISSING — run `gamb login`"
         }
     );
     // The same resolution a run performs, so doctor gates on it too.
@@ -172,7 +174,7 @@ pub async fn run(
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => (),
         result => result?,
     }
-    anyhow::ensure!(has_key, "no API key configured (run `sakana login`)");
+    anyhow::ensure!(has_key, "no API key configured (run `gamb login`)");
     engine_check.map(drop)
 }
 

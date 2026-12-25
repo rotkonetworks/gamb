@@ -24,7 +24,7 @@ pub fn init() {
         let _ = dispatch.apply();
     }
     log::info!(
-        "sakana {VERSION} on {} {}",
+        "gamb {VERSION} on {} {}",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
@@ -63,7 +63,7 @@ fn keep_panics(path: PathBuf) {
             // A closed stderr must not cause a second panic in this hook.
             let _ = writeln!(
                 std::io::stderr(),
-                "sakana: crash details saved to {}",
+                "gamb: crash details saved to {}",
                 path.display()
             );
         }
@@ -79,7 +79,7 @@ fn record_panic(path: &Path, panic: &dyn Display) -> std::io::Result<()> {
         .open(path)?;
     writeln!(
         file,
-        "[{}][panic][ERROR] sakana {VERSION}: {panic}\n{}",
+        "[{}][panic][ERROR] gamb {VERSION}: {panic}\n{}",
         now(),
         std::backtrace::Backtrace::force_capture()
     )
@@ -124,7 +124,7 @@ mod tests {
         let mut lines = log.lines();
         assert_eq!(lines.next(), Some("earlier line"));
         let panic = lines.next().unwrap();
-        assert!(panic.contains("[panic][ERROR] sakana "), "{panic}");
+        assert!(panic.contains("[panic][ERROR] gamb "), "{panic}");
         assert!(panic.ends_with(": index out of bounds"), "{panic}");
         assert!(
             log.contains("a_panic_is_appended_with_its_backtrace"),

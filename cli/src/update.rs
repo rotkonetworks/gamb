@@ -4,14 +4,14 @@
 //! disturbs a live session — it applies on restart.
 //!
 //! ```text
-//! $SAKANA_HOME/cli/versions/<version>/sakana
+//! $SAKANA_HOME/cli/versions/<version>/gamb
 //! $SAKANA_HOME/cli/current -> versions/<version>
-//! ~/.local/bin/sakana  -> $SAKANA_HOME/cli/current/sakana
+//! ~/.local/bin/gamb  -> $SAKANA_HOME/cli/current/gamb
 //! ```
 //!
 //! The CLI release publishes, under the bucket's `cli/` root, a `feeds/<channel>`
 //! file (the latest version, as plain text) and
-//! `v1/<platform>/<version>/sakana.tar.gz`, signed with the GUI updater's
+//! `v1/<platform>/<version>/gamb.tar.gz`, signed with the GUI updater's
 //! key. Source builds never update themselves.
 
 use std::fs;
@@ -37,7 +37,7 @@ pub const VERSION: &str = match option_env!("SAKANA_RELEASE_VERSION") {
 /// Only stamped release builds update; a source build never replaces itself.
 const RELEASE: bool = option_env!("SAKANA_RELEASE_VERSION").is_some();
 
-const BIN: &str = "sakana";
+const BIN: &str = "gamb";
 const CHANNEL: &str = crate::build_constants::UPDATER_CHANNEL;
 const BASE_URL: &str = crate::build_constants::UPDATER_BASE_URL;
 const INSTALL_HINT: &str = "curl -fsSL https://dl.code.sakana.ai/cli/install.sh | sh";
@@ -88,7 +88,7 @@ pub enum Status {
     Failed,
 }
 
-/// `sakana update`: install the channel's latest release now.
+/// `gamb update`: install the channel's latest release now.
 pub async fn update() -> Result<()> {
     let root = managed_root()?;
     let client = http()?;
@@ -96,27 +96,27 @@ pub async fn update() -> Result<()> {
         .await
         .context("could not check for updates")?;
     if current_version(&root).is_some_and(|current| current >= latest) {
-        println!("Sakana Code {latest} is up to date");
+        println!("gamb {latest} is up to date");
         return Ok(());
     }
-    eprintln!("Downloading Sakana Code {latest}…");
+    eprintln!("Downloading gamb {latest}…");
     match install_release(&client, &root, &latest, true).await? {
         Outcome::Installed => println!(
-            "Updated Sakana Code to {latest} — sessions already open keep {VERSION} until they restart"
+            "Updated gamb to {latest} — sessions already open keep {VERSION} until they restart"
         ),
         // A sibling process installed it while this one waited for the lock.
-        Outcome::UpToDate | Outcome::Busy => println!("Sakana Code {latest} is up to date"),
+        Outcome::UpToDate | Outcome::Busy => println!("gamb {latest} is up to date"),
     }
     Ok(())
 }
 
-/// `sakana install`: adopt this binary as the managed install, link it
+/// `gamb install`: adopt this binary as the managed install, link it
 /// onto the PATH, and make sure new shells find it — the step install.sh ends
 /// with, and the repair for a broken layout.
 pub fn install() -> Result<()> {
     ensure!(
         RELEASE,
-        "sakana {VERSION} is a source build; only release builds install. Get one with:\n  {INSTALL_HINT}"
+        "gamb {VERSION} is a source build; only release builds install. Get one with:\n  {INSTALL_HINT}"
     );
     let home = std::env::home_dir().context("no home directory")?;
     let bin_dir = home.join(".local").join("bin");
@@ -126,7 +126,7 @@ pub fn install() -> Result<()> {
         &root()?,
         &bin_dir,
     )?;
-    println!("installed sakana {VERSION} at {}", link.display());
+    println!("installed gamb {VERSION} at {}", link.display());
     let on_path = std::env::var_os("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir == bin_dir));
     if !on_path {
@@ -167,7 +167,7 @@ pub fn install() -> Result<()> {
     if providers::active().api_key_from_env().is_none()
         && sakanacode_core::credentials::load_api_key().is_none()
     {
-        println!("next: sakana login");
+        println!("next: gamb login");
     }
     Ok(())
 }
@@ -196,7 +196,7 @@ fn shell_profile(
         "bash" => (home.join(".bashrc"), PATH_LINE),
         "fish" => {
             let config = config_home.map_or_else(|| home.join(".config"), Path::to_path_buf);
-            (config.join("fish/conf.d/sakana.fish"), FISH_PATH_LINE)
+            (config.join("fish/conf.d/gamb.fish"), FISH_PATH_LINE)
         }
         _ => return None,
     })
@@ -226,7 +226,7 @@ fn append_once(file: &Path, line: &str) -> Result<()> {
         .create(true)
         .append(true)
         .open(file)?;
-    write!(out, "{lead}# Added by sakana install\n{line}\n")?;
+    write!(out, "{lead}# Added by gamb install\n{line}\n")?;
     Ok(())
 }
 
@@ -263,7 +263,7 @@ pub fn describe() -> String {
                 _ => format!("managed · {auto}"),
             }
         }
-        _ => format!("unmanaged ({}) — `sakana install` adopts it", exe.display()),
+        _ => format!("unmanaged ({}) — `gamb install` adopts it", exe.display()),
     }
 }
 
@@ -315,7 +315,7 @@ async fn check(root: &Path, managed: bool, running: &Version) -> Option<Status> 
         // The TUI sends stderr to its log file, so the reason lands there.
         Some(latest) => install_release(&client, root, latest, false)
             .await
-            .inspect_err(|e| eprintln!("sakana: auto-update to {latest} failed: {e:#}"))
+            .inspect_err(|e| eprintln!("gamb: auto-update to {latest} failed: {e:#}"))
             .is_err(),
         None => false,
     };
@@ -342,7 +342,7 @@ fn root() -> Result<PathBuf> {
 fn managed_root() -> Result<PathBuf> {
     ensure!(
         RELEASE,
-        "sakana {VERSION} is a source build and does not update itself; \
+        "gamb {VERSION} is a source build and does not update itself; \
          rebuild the checkout, or install a release:\n  {INSTALL_HINT}"
     );
     let root = root()?;
@@ -377,7 +377,7 @@ fn platform() -> Result<String> {
     let os = match std::env::consts::OS {
         "macos" => "darwin",
         "linux" => "linux",
-        other => bail!("no sakana releases for {other}"),
+        other => bail!("no gamb releases for {other}"),
     };
     Ok(format!("{os}-{}", std::env::consts::ARCH))
 }
@@ -680,7 +680,7 @@ mod tests {
             None,
             sk,
             data,
-            Some("timestamp:0\tfile:sakana.tar.gz"),
+            Some("timestamp:0\tfile:gamb.tar.gz"),
             Some("signature from tauri secret key"),
         )
         .unwrap();
@@ -778,7 +778,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            format!("{err:#}").contains("expected \"sakana 1.2.0\""),
+            format!("{err:#}").contains("expected \"gamb 1.2.0\""),
             "{err:#}"
         );
         assert_eq!(current_version(root.path()), None);
@@ -891,13 +891,13 @@ mod tests {
         assert_eq!(profile("/usr/local/bin/bash"), Some(home.join(bash)));
         assert_eq!(
             shell_profile("/opt/homebrew/bin/fish", home, None, None),
-            Some((home.join(".config/fish/conf.d/sakana.fish"), FISH_PATH_LINE))
+            Some((home.join(".config/fish/conf.d/gamb.fish"), FISH_PATH_LINE))
         );
         assert_eq!(
             shell_profile("fish", home, None, Some(Path::new("/cfg")))
                 .unwrap()
                 .0,
-            Path::new("/cfg/fish/conf.d/sakana.fish")
+            Path::new("/cfg/fish/conf.d/gamb.fish")
         );
         assert_eq!(profile("/bin/tcsh"), None);
         assert_eq!(profile(""), None);
@@ -928,15 +928,15 @@ mod tests {
         append_once(&rc, PATH_LINE).unwrap();
         assert_eq!(
             fs::read_to_string(&rc).unwrap(),
-            format!("alias ll='ls -l'\n\n# Added by sakana install\n{PATH_LINE}\n")
+            format!("alias ll='ls -l'\n\n# Added by gamb install\n{PATH_LINE}\n")
         );
 
         // A new file gets no leading blank line; fish's conf.d may not exist yet.
-        let fish = home.path().join(".config/fish/conf.d/sakana.fish");
+        let fish = home.path().join(".config/fish/conf.d/gamb.fish");
         append_once(&fish, FISH_PATH_LINE).unwrap();
         assert_eq!(
             fs::read_to_string(&fish).unwrap(),
-            format!("# Added by sakana install\n{FISH_PATH_LINE}\n")
+            format!("# Added by gamb install\n{FISH_PATH_LINE}\n")
         );
     }
 

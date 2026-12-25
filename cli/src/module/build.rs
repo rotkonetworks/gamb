@@ -167,7 +167,7 @@ impl BuildModule {
             .with_context(|| format!("resolve manifest {}", manifest_path.display()))?;
         ensure!(
             manifest_path.starts_with(repo_root),
-            "manifest {} is outside the Sakana Code source tree {}",
+            "manifest {} is outside the gamb source tree {}",
             manifest_path.display(),
             repo_root.display()
         );
@@ -259,7 +259,7 @@ impl BuildModule {
             .with_context(|| format!("resolve artifact directory {}", output_parent.display()))?;
         ensure!(
             output_parent.starts_with(repo_root),
-            "{} source resolves outside the Sakana Code source tree",
+            "{} source resolves outside the gamb source tree",
             raw.name()
         );
         let output_path = output_parent.join(&output_name);
@@ -325,7 +325,7 @@ fn build_one(module: &BuildModule, repo_root: &Path, check: bool) -> Result<()> 
     if check {
         let expected = fs::read(&module.output_path).with_context(|| {
             format!(
-                "artifact is missing: {}; run `sakana module build {}`",
+                "artifact is missing: {}; run `gamb module build {}`",
                 module.output_path.display(),
                 module.manifest_path.display()
             )
@@ -334,7 +334,7 @@ fn build_one(module: &BuildModule, repo_root: &Path, check: bool) -> Result<()> 
             fs::read(&built).with_context(|| format!("read built artifact {}", built.display()))?;
         ensure!(
             expected == actual,
-            "artifact is stale: {}; run `sakana module build {}`",
+            "artifact is stale: {}; run `gamb module build {}`",
             module.output_path.display(),
             module.manifest_path.display()
         );

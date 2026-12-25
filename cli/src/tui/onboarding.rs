@@ -189,9 +189,9 @@ impl Onboarding {
             banner::wordmark(Some(crate::update::VERSION)),
             banner::tagline(),
             blank(),
-            heading("  Sign in to Sakana Code"),
+            heading("  Sign in to gamb"),
             line(
-                "  Sakana Code talks to the model with your Sakana AI API key",
+                "  gamb talks to the model with your API key",
                 theme::muted(),
             ),
             blank(),
@@ -511,13 +511,13 @@ mod tests {
 
         let mut ob = Onboarding::new(Context::Launch);
         let s = content(&mut ob);
-        assert!(s.contains("Sign in to Sakana Code"));
+        assert!(s.contains("Sign in to gamb"));
         assert!(s.contains("><>"), "the drifting fish must be on screen");
         assert!(
-            s.contains("Sakana Code"),
+            s.contains("gamb"),
             "the wordmark must brand the screen"
         );
-        assert!(s.contains("Sakana AI API key"));
+        assert!(s.contains("API key"));
         assert!(s.contains("The intelligence of a school"));
         assert!(s.contains("1. Sign in with your browser"));
         assert!(s.contains("2. Paste an API key"));

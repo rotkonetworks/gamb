@@ -112,7 +112,7 @@ async fn run_inner(
     let model = client.model.clone();
     let client = client
         .client()?
-        .with_metadata([("client", "Sakana Code (headless)")])
+        .with_metadata([("client", "gamb (headless)")])
         .with_client_name(&format!(
             "sakana-code-cli-headless/{}",
             crate::update::VERSION
@@ -152,7 +152,7 @@ async fn run_inner(
         // The codex-style config block: what this run is, before it runs — so
         // a CI log always shows the model, sandbox, and workspace a surprise
         // came from.
-        eprintln!("Sakana Code v{}", crate::update::VERSION);
+        eprintln!("gamb v{}", crate::update::VERSION);
         eprintln!("--------");
         eprintln!("workdir: {}", cwd.display());
         eprintln!("model: {model}");
@@ -169,7 +169,7 @@ async fn run_inner(
         eprintln!("--------");
         eprintln!("user");
         eprintln!("{prompt}");
-        eprintln!("Sakana Code");
+        eprintln!("gamb");
     }
 
     let sub_id = convo.submitter().user_input(prompt);

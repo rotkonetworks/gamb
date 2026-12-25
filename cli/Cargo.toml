@@ -15,8 +15,12 @@ categories = ["artificial-intelligence", "development-tools", "command-line-util
 opt-level = 3
 
 [[bin]]
-name = "sakana"
+name = "gamb"
 path = "src/main.rs"
+
+[[bin]]
+name = "gamb-mcp"
+path = "src/bin/gamb-mcp.rs"
 
 [features]
 

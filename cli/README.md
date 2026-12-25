@@ -1,4 +1,4 @@
-# sakana
+# gamb
 
 The terminal frontend for [sakanacode-core](../core/README.md). The core
 library runs in-process and owns the agent logic.
@@ -7,30 +7,30 @@ See the **[CLI user guide](../docs/USER_GUIDE.md#2-interactive-cli-sakana-tui)**
 for a walkthrough or [Support](../SUPPORT.md) for help and bug reports.
 
 ```bash
-sakana                        # launch the interactive terminal UI (TUI)
-sakana resume                 # pick a past session in this workspace to reopen
-sakana resume --last          # reopen the most recently active session
-sakana resume "flaky hunt"    # reopen a session by its /rename name or short ID
-sakana resume --last --fork   # continue in a copy of a session, leaving the original as it is
-sakana exec "fix the tests"   # run one prompt headlessly and exit
-echo "prompt" | sakana -p     # pipe a prompt in from stdin
-sakana exec … --json          # emit machine-readable JSONL event stream
-sakana exec … -o out.md       # write the final assistant message to a file
-sakana login                  # browser sign-in; stores the key on this machine
-sakana login --manual         # paste a key instead (default over SSH / headless)
-sakana login --browser        # force the browser flow
-sakana logout                 # remove the stored key
-sakana doctor                 # report effective config, auth, and sandbox state
-sakana update                 # install the latest release (release builds)
-sakana module list            # list middleware modules + load status
-sakana module check <path>    # validate one module (middleware or engine)
-sakana module new @me/guard --kind middleware --language go --hooks tool.before_execute
-sakana module build guard/manifest.toml
+gamb                        # launch the interactive terminal UI (TUI)
+gamb resume                 # pick a past session in this workspace to reopen
+gamb resume --last          # reopen the most recently active session
+gamb resume "flaky hunt"    # reopen a session by its /rename name or short ID
+gamb resume --last --fork   # continue in a copy of a session, leaving the original as it is
+gamb exec "fix the tests"   # run one prompt headlessly and exit
+echo "prompt" | gamb -p     # pipe a prompt in from stdin
+gamb exec … --json          # emit machine-readable JSONL event stream
+gamb exec … -o out.md       # write the final assistant message to a file
+gamb login                  # browser sign-in; stores the key on this machine
+gamb login --manual         # paste a key instead (default over SSH / headless)
+gamb login --browser        # force the browser flow
+gamb logout                 # remove the stored key
+gamb doctor                 # report effective config, auth, and sandbox state
+gamb update                 # install the latest release (release builds)
+gamb module list            # list middleware modules + load status
+gamb module check <path>    # validate one module (middleware or engine)
+gamb module new @me/guard --kind middleware --language go --hooks tool.before_execute
+gamb module build guard/manifest.toml
 ```
 
-## Interactive TUI (`sakana` & `sakana resume`)
+## Interactive TUI (`gamb` & `gamb resume`)
 
-Running `sakana` (or `sakana resume`) opens the interactive terminal UI in the
+Running `gamb` (or `gamb resume`) opens the interactive terminal UI in the
 current workspace (`-C` / `--cwd <DIR>` overrides the workspace directory).
 
 ### Slash commands
@@ -76,9 +76,9 @@ Type `/` in the composer to open the command palette (`Up`/`Down` to select,
 | `Ctrl+C` | Stop a running turn, clear non-empty input, or press twice on empty input to quit |
 | `Ctrl+D` | Stop a running turn, or quit when the composer is empty |
 
-## Headless & scripting (`sakana exec` / `-p`)
+## Headless & scripting (`gamb exec` / `-p`)
 
-Use `sakana exec [PROMPT]` or `-p` / `--prompt [PROMPT]` for non-interactive
+Use `gamb exec [PROMPT]` or `-p` / `--prompt [PROMPT]` for non-interactive
 automation and shell pipelines. Omit `PROMPT` (or pass `-`) to read the prompt
 from `stdin`:
 
@@ -89,14 +89,14 @@ access to sensitive credentials and with restricted network access.
 
 ```sh
 # Direct prompt
-sakana exec "run cargo test and summarize any failures"
+gamb exec "run cargo test and summarize any failures"
 
 # Stdin pipeline
-echo "review the current git diff for bugs" | sakana -p
-cat prompt.txt | sakana exec -
+echo "review the current git diff for bugs" | gamb -p
+cat prompt.txt | gamb exec -
 
 # Machine-readable JSONL event stream on stdout + save final message
-sakana exec "generate release notes" --json -o RELEASE_NOTES.md
+gamb exec "generate release notes" --json -o RELEASE_NOTES.md
 ```
 
 ### Global & headless flags
@@ -139,20 +139,20 @@ curl -fsSL https://dl.code.sakana.ai/cli/install.sh | sh
 ```
 
 Each version lives in `$SAKANA_HOME/cli/versions/<version>`; `current` points
-at the one `~/.local/bin/sakana` runs. The terminal UI checks for a new
+at the one `~/.local/bin/gamb` runs. The terminal UI checks for a new
 release channel shortly after launch and every six hours, installs it in the 
 background, and shows
 `✓ updated to <version> · restart to apply` at the bottom right. Open sessions
 keep their version; the next launch runs the new one.
 
-- `sakana update` installs the latest release now.
+- `gamb update` installs the latest release now.
 - `SAKANA_DISABLE_AUTOUPDATE=1` stops the background install.
-- `sakana install` adopts the running release binary and repairs the link.
+- `gamb install` adopts the running release binary and repairs the link.
   When `~/.local/bin` is not on your PATH, it adds one line to your shell's
   profile (`.zshrc`, bash's login profile on macOS or `.bashrc`, or fish's
   `conf.d`); `SAKANA_NO_MODIFY_PATH=1` skips that.
 - `doctor` reports the install line.
-- `sakana show-third-party-licenses` pages the dependency license texts the
+- `gamb show-third-party-licenses` pages the dependency license texts the
   release binary embeds (in `less`); source builds do not carry the command.
 - Source builds (`cargo build`) never update themselves.
 

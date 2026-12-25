@@ -1263,7 +1263,7 @@ mod tests {
         app.commit(Block::Raw("first note".into()));
         let text: String = flat(&app.take_unflushed_lines(80)).join("\n");
         assert!(
-            text.contains("Sakana Code") && text.contains("first note"),
+            text.contains("gamb") && text.contains("first note"),
             "banner + note flush together"
         );
 

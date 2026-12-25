@@ -7,7 +7,7 @@ fn a_closed_pipe_preserves_the_doctor_exit_status() {
     // Close the reader before spawning so the test doesn't race with `head`.
     let (reader, writer) = io::pipe().unwrap();
     drop(reader);
-    let mut doctor = Command::new(env!("CARGO_BIN_EXE_sakana"));
+    let mut doctor = Command::new(env!("CARGO_BIN_EXE_gamb"));
     doctor
         .arg("doctor")
         .current_dir(home.path())

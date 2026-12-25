@@ -21,7 +21,7 @@ mod build;
 mod scaffold;
 
 pub(super) const SOURCE_TREE_REQUIRED: &str = concat!(
-    "plugin scaffolding and builds currently run only inside a Sakana Code source checkout; ",
+    "plugin scaffolding and builds currently run only inside a gamb source checkout; ",
     "could not find the protocol schemas, core/wit, and sdk/go/go.mod in any parent directory"
 );
 

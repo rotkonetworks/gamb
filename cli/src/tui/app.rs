@@ -471,13 +471,13 @@ impl App {
             if let Some(id) = self.resumable_session() {
                 let handle = resume_handle(&self.store, id);
                 notes.push(format!(
-                    "Resume this session with:\n  sakana resume {handle}"
+                    "Resume this session with:\n  gamb resume {handle}"
                 ));
             }
         }
         if let Some(crate::update::Status::Installed(version)) = &self.update {
             notes.push(format!(
-                "Sakana Code {version} is installed and runs from the next launch"
+                "gamb {version} is installed and runs from the next launch"
             ));
         }
         notes
@@ -486,7 +486,7 @@ impl App {
     // ───────────────────────── render ─────────────────────────
 }
 
-/// The handle `sakana resume <handle>` takes on the command line: the name
+/// The handle `gamb resume <handle>` takes on the command line: the name
 /// chosen with `/rename` (quoted when whitespace or quotes would split it in
 /// the shell), or the distinguishing half of the session id.
 fn resume_handle(store: &SessionStore, id: &str) -> String {

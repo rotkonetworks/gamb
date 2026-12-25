@@ -734,7 +734,7 @@ mod tests {
         }
         frame(&mut app, &mut screen, &mut term);
         assert!(
-            term.rows.join("\n").contains("Ask Sakana Code"),
+            term.rows.join("\n").contains("Ask gamb"),
             "the composer is on screen before the exit"
         );
 
@@ -758,7 +758,7 @@ mod tests {
         // below the cursor being blank covers the fish and the status line.
         let visible = term.rows.join("\n");
         assert!(
-            !visible.contains("/help") && !visible.contains("Ask Sakana Code"),
+            !visible.contains("/help") && !visible.contains("Ask gamb"),
             "no composer or palette remains on screen: {visible}"
         );
         let last_transcript_row = term

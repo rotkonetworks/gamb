@@ -75,7 +75,7 @@ fn exec(cwd: &Path, replies: [String; 2]) -> Output {
             write!(stream, "HTTP/1.1 {reply}").unwrap();
         }
     });
-    Command::new(env!("CARGO_BIN_EXE_sakana"))
+    Command::new(env!("CARGO_BIN_EXE_gamb"))
         .current_dir(cwd)
         .env("HOME", cwd)
         .env("SAKANA_HOME", cwd)

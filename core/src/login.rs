@@ -118,7 +118,7 @@ pub async fn login(manual: bool) -> Result<serde_json::Map<String, serde_json::V
 
     eprintln!("Opening browser to complete login:\n\n  {}\n", login.url);
     eprintln!(
-        "(If the browser does not open, copy the URL above. Stuck? Try `sakana login --manual`.)"
+        "(If the browser does not open, copy the URL above. Stuck? Try `gamb login --manual`.)"
     );
     open_browser(&login.url);
 
