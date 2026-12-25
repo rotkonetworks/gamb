@@ -73,6 +73,29 @@ pub fn resolve_engine(engine: Option<&str>, cwd: &Path) -> Result<EngineChoice> 
             label: "builtin".to_string(),
         });
     }
+    if raw == "agy" || raw == "acp:agy" {
+        let on_path = std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join("agy").is_file())
+        });
+        if !on_path {
+            anyhow::bail!("`agy` not found on PATH (required for `--engine agy`)");
+        }
+        return Ok(EngineChoice {
+            builder: EngineBuilder::acp("agy", vec!["acp".to_owned()]),
+            label: "agy (ACP)".to_string(),
+        });
+    }
+    if let Some(cmd_line) = raw.strip_prefix("acp:") {
+        let mut parts = cmd_line.split_whitespace();
+        let cmd = parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("`--engine acp:` requires a command"))?;
+        let args: Vec<String> = parts.map(ToOwned::to_owned).collect();
+        return Ok(EngineChoice {
+            builder: EngineBuilder::acp(cmd, args),
+            label: format!("acp:{cmd_line}"),
+        });
+    }
     let raw = raw.strip_prefix(WASM_ENGINE_ID_PREFIX).unwrap_or(raw);
     let manifest = if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
@@ -91,7 +114,7 @@ pub fn resolve_engine(engine: Option<&str>, cwd: &Path) -> Result<EngineChoice> 
             let error = report.error.map_or_else(String::new, |e| format!("{e}"));
             anyhow::bail!(
                 "engine module {name} failed to load: {error} — validate with \
-                 `sakana module check {}`",
+                 `gamb module check {}`",
                 manifest.display()
             )
         }
@@ -309,14 +332,14 @@ fn with_trust(
 fn prompt_trust(cwd: &Path, signature: &str) -> Result<()> {
     if !io::stdin().is_terminal() {
         anyhow::bail!(
-            "repository prompts in {} are not trusted; run `sakana` in that directory to review them",
+            "repository prompts in {} are not trusted; run `gamb` in that directory to review them",
             cwd.display()
         );
     }
     let mut stderr = io::stderr().lock();
     writeln!(
         stderr,
-        "Sakana Code may behave in ways you do not intend because of this directory's settings (such as AGENTS.md).\nTrust the contents of {}? [y/N]",
+        "gamb may behave in ways you do not intend because of this directory's settings (such as AGENTS.md).\nTrust the contents of {}? [y/N]",
         cwd.display()
     )?;
     stderr.flush()?;

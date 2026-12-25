@@ -153,6 +153,9 @@ pub struct Provider {
     /// Currently only supported for sakana providers.
     #[serde(default)]
     login: Login,
+    /// Wire protocol (`"responses"` or `"chat_completions"`).
+    #[serde(default)]
+    wire_api: Option<String>,
     /// Method for querying the user's quota.
     #[serde(default)]
     quota: QuotaMethod,
@@ -187,6 +190,33 @@ impl Provider {
                     .unwrap_or_else(|| self.base_url.clone())
             },
         )
+    }
+
+    /// Whether the resolved endpoint targets loopback (`127.0.0.1`, `localhost`, `[::1]`).
+    pub fn is_loopback(&self) -> bool {
+        let url = self.resolved_base_url();
+        let lower = url.to_ascii_lowercase();
+        lower.starts_with("http://127.0.0.1")
+            || lower.starts_with("http://localhost")
+            || lower.starts_with("http://[::1]")
+    }
+
+    /// Select wire protocol: explicit `wire_api`, else `ChatCompletions` for
+    /// non-`sakana` loopback endpoints, else `Responses`.
+    pub fn wire_api(&self) -> crate::client::http::WireApi {
+        if let Some(raw) = self.wire_api.as_deref() {
+            if raw.eq_ignore_ascii_case("chat_completions")
+                || raw.eq_ignore_ascii_case("chat-completions")
+            {
+                return crate::client::http::WireApi::ChatCompletions;
+            }
+            return crate::client::http::WireApi::Responses;
+        }
+        if self.is_loopback() && self.id != "sakana" {
+            crate::client::http::WireApi::ChatCompletions
+        } else {
+            crate::client::http::WireApi::Responses
+        }
     }
 
     /// Fetch this provider's models, applying local metadata overrides.

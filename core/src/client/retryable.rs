@@ -172,6 +172,13 @@ impl Retryable {
         }
     }
 
+    pub fn with_wire_api(self, wire_api: super::http::WireApi) -> Self {
+        Self {
+            inner: Box::new(self.inner.with_wire_api(wire_api)),
+            ..self
+        }
+    }
+
     /// Forward request metadata to the wrapped client.
     pub fn with_metadata<I, P, K, V>(self, metadata: I) -> Self
     where

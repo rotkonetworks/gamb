@@ -13,6 +13,7 @@ use crate::protocol::{Op, Submission, UserInputPayload};
 use crate::session::Session;
 use crate::wasm_runtime::{best_effort_name, WasmManifest};
 
+pub(crate) mod acp;
 pub(crate) mod builtin;
 pub(crate) mod common_tasks;
 pub(crate) mod wasm_engine;
@@ -28,6 +29,8 @@ pub struct EngineBuilder {
 #[derive(Clone)]
 enum EngineKind {
     Builtin,
+    /// Native Agent Client Protocol (ACP) stdio server (e.g. `agy acp`).
+    Acp { command: String, args: Vec<String> },
     /// A manifest path, read and compiled at every [`EngineBuilder::build`].
     Wasm(PathBuf),
     /// Already validated and compiled: `build` hands back this artifact.
@@ -43,6 +46,9 @@ impl std::fmt::Debug for EngineBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
             EngineKind::Builtin => f.write_str("EngineBuilder::builtin"),
+            EngineKind::Acp { command, args } => {
+                write!(f, "EngineBuilder::acp({command} {})", args.join(" "))
+            }
             EngineKind::Wasm(manifest) => {
                 write!(f, "EngineBuilder::wasm({})", manifest.display())
             }
@@ -57,6 +63,15 @@ impl EngineBuilder {
     pub const fn builtin() -> Self {
         Self {
             kind: EngineKind::Builtin,
+        }
+    }
+
+    pub fn acp(command: impl Into<String>, args: Vec<String>) -> Self {
+        Self {
+            kind: EngineKind::Acp {
+                command: command.into(),
+                args,
+            },
         }
     }
 
@@ -93,6 +108,10 @@ impl EngineBuilder {
     pub fn build(&self) -> anyhow::Result<EngineImpl> {
         match &self.kind {
             EngineKind::Builtin => Ok(EngineImpl::Builtin),
+            EngineKind::Acp { command, args } => Ok(EngineImpl::Acp {
+                command: command.clone(),
+                args: args.clone(),
+            }),
             EngineKind::Wasm(manifest_path) => {
                 let imp =
                     wasm_engine::load_checked_engine(manifest_path).map_err(|e| anyhow!("{e}"))?;
@@ -105,6 +124,7 @@ impl EngineBuilder {
 
 pub enum EngineImpl {
     Builtin,
+    Acp { command: String, args: Vec<String> },
     Wasm(Arc<wasm_engine::WasmEngineImpl>),
 }
 
@@ -120,6 +140,9 @@ impl EngineImpl {
                         break;
                     }
                 }
+            }
+            Self::Acp { command, args } => {
+                acp::run_loop(Arc::clone(&session), rx_sub, command, args).await;
             }
             Self::Wasm(imp) => {
                 // Instantiated on the first submission: a component can trap
@@ -190,6 +213,21 @@ impl EngineImpl {
             Self::Builtin => {
                 builtin::run_turn(&session, &id, &UserInputPayload::new(&text), cancel).await;
                 Ok(())
+            }
+            Self::Acp { command, args } => {
+                let result = acp::run_single_turn(
+                    Arc::clone(&session),
+                    id.clone(),
+                    text,
+                    command,
+                    args,
+                    cancel,
+                )
+                .await;
+                if let Err(error) = &result {
+                    session.emit_turn_failed(&id, &Coded::new(error, "engine.acp.run_single_turn"));
+                }
+                result
             }
             Self::Wasm(imp) => {
                 let result = imp

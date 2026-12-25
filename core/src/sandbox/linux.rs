@@ -223,7 +223,8 @@ pub fn enter<I: Iterator<Item = OsString>>(mut args: I) -> io::Result<()> {
     }
     let descriptor = |arg: Option<OsString>| -> Option<RawFd> { arg?.to_str()?.parse().ok() };
     let (ruleset, environment) = (descriptor(args.next()), descriptor(args.next()));
-    let (Some(ruleset), Some(environment), mut next_arg) = (ruleset, environment, args.next())
+    let (Some(ruleset), Some(environment), Some(mut next_arg)) =
+        (ruleset, environment, args.next())
     else {
         return Err(io::Error::other(
             "the sandbox's inner step takes a ruleset, an environment and a command",
