@@ -2902,6 +2902,7 @@ dependencies = [
  "wasmtime-wasi-http",
  "webpki-roots",
  "windows-sys 0.61.2",
+ "zstd",
 ]
 
 [[package]]

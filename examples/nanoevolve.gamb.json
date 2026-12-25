@@ -1,0 +1,18 @@
+{
+  "name": "example-target",
+  "editable": ["src/"],
+  "evaluator": ["./evaluate.sh"],
+  "task": "task.md",
+  "base": "HEAD",
+  "workers": 2,
+  "islands": 2,
+  "max_programs": 40,
+  "agent_timeout_min": 20,
+  "selection": "map_elites",
+  "cascade": ["check"],
+  "dedupe": true,
+  "agent": ["/home/alice/.local/bin/gamb", "-C", "{dir}", "--permission-mode", "workspace-write", "-p"],
+  "models": [
+    {"harness": "gamb", "model": "Muse-Glimmer-1.5-30B-EXL3-3.5bpw", "thinking": "low", "weight": 1}
+  ]
+}

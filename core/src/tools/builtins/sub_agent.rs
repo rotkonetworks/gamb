@@ -59,6 +59,111 @@ impl BuiltinModule for SubAgentModule {
     }
 }
 
+/// Structured output contract enforced on sub-agent replies to keep parent
+/// context bounded and parseable (inspired by Nanocode's Code Mode contracts).
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub(crate) struct OutputContract {
+    #[serde(default)]
+    pub required_keys: Vec<String>,
+    #[serde(default)]
+    pub max_bytes: Option<usize>,
+    #[serde(default)]
+    pub require_json: bool,
+}
+
+fn extract_json_slice(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(after) = trimmed.strip_prefix("```json") {
+        if let Some(end) = after.find("```") {
+            return after[..end].trim();
+        }
+    }
+    if let Some(after) = trimmed.strip_prefix("```") {
+        if let Some(end) = after.find("```") {
+            return after[..end].trim();
+        }
+    }
+    trimmed
+}
+
+fn contract_prompt_suffix(contract: &OutputContract) -> String {
+    let max_b = contract.max_bytes.unwrap_or(4096);
+    if contract.required_keys.is_empty() {
+        format!(
+            "\n\nOUTPUT CONTRACT: Reply with a single compact JSON object (max {max_b} bytes). No prose outside JSON."
+        )
+    } else {
+        format!(
+            "\n\nOUTPUT CONTRACT: Reply with a single compact JSON object (max {max_b} bytes) containing non-null keys: {}. No prose outside JSON.",
+            contract.required_keys.join(", ")
+        )
+    }
+}
+
+pub(crate) fn validate_output_contract(
+    raw: &str,
+    contract: &OutputContract,
+) -> Result<String, String> {
+    let max_bytes = contract.max_bytes.unwrap_or(4096);
+    if !contract.require_json && contract.required_keys.is_empty() {
+        if raw.len() > max_bytes {
+            return Err(format!(
+                "output_contract violation: reply length {} exceeds max_bytes {max_bytes}",
+                raw.len()
+            ));
+        }
+        return Ok(raw.to_owned());
+    }
+    let slice = extract_json_slice(raw);
+    let value: serde_json::Value = serde_json::from_str(slice)
+        .map_err(|e| format!("output_contract violation: invalid JSON ({e})"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "output_contract violation: top-level JSON must be an object".to_owned())?;
+    for key in &contract.required_keys {
+        match obj.get(key) {
+            Some(v) if !v.is_null() => {}
+            _ => {
+                return Err(format!(
+                    "output_contract violation: missing or null required key `{key}`"
+                ));
+            }
+        }
+    }
+    let compact = serde_json::to_string(&value)
+        .map_err(|e| format!("output_contract violation: serialize failed ({e})"))?;
+    if compact.len() > max_bytes {
+        return Err(format!(
+            "output_contract violation: compact JSON length {} exceeds max_bytes {max_bytes}",
+            compact.len()
+        ));
+    }
+    Ok(compact)
+}
+
+fn output_contract_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "description": "Optional typed JSON output contract to keep parent context bounded.",
+        "properties": {
+            "required_keys": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Top-level JSON object keys that must be present and non-null."
+            },
+            "max_bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Maximum allowed compact output size in bytes (default 4096)."
+            },
+            "require_json": {
+                "type": "boolean",
+                "description": "Require the reply to be a valid JSON object."
+            }
+        }
+    })
+}
+
 /// Build the specification for asynchronously spawning a sub-agent.
 fn spawn_sub_agent_spec() -> ToolSpec {
     serde_json::from_value(serde_json::json!({
@@ -84,7 +189,8 @@ fn spawn_sub_agent_spec() -> ToolSpec {
                     "type": "integer",
                     "minimum": 1,
                     "description": "Optional maximum runtime in seconds."
-                }
+                },
+                "output_contract": output_contract_schema()
             },
             "required": ["name", "system_prompt", "instruction"]
         }
@@ -100,6 +206,8 @@ async fn spawn_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
         system_prompt: String,
         instruction: String,
         timeout_seconds: Option<u64>,
+        #[serde(default)]
+        output_contract: Option<OutputContract>,
     }
 
     let ToolArgs {
@@ -109,12 +217,16 @@ async fn spawn_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
         ..
     } = tool_args;
     let args: Args = serde_json::from_value(args_value)?;
+    let system_prompt = match &args.output_contract {
+        Some(c) => format!("{}{}", args.system_prompt, contract_prompt_suffix(c)),
+        None => args.system_prompt,
+    };
 
     let sub_agent_state = Arc::new(
         agent_state
             .fork_for_subagent(&args.name)?
             .without_tool("spawn_sub_agent")
-            .with_system_prompts([Message::system(&args.system_prompt)])
+            .with_system_prompts([Message::system(&system_prompt)])
             .with_event_sender(EventSender::AgentMailbox(Arc::downgrade(&agent_state))),
     );
     let sub_agent_id = sub_agent_state.agent_id().to_owned();
@@ -261,7 +373,8 @@ fn run_sub_agent_spec() -> ToolSpec {
                 "instruction": {
                     "type": "string",
                     "description": "the first message to be sent",
-                }
+                },
+                "output_contract": output_contract_schema()
             },
             "required": ["name", "system_prompt", "instruction"]
         }
@@ -274,6 +387,8 @@ async fn run_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
         name: String,
         system_prompt: String,
         instruction: String,
+        #[serde(default)]
+        output_contract: Option<OutputContract>,
     }
 
     let ToolArgs {
@@ -283,6 +398,10 @@ async fn run_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
         ..
     } = tool_args;
     let args: Args = serde_json::from_value(args_value)?;
+    let system_prompt = match &args.output_contract {
+        Some(c) => format!("{}{}", args.system_prompt, contract_prompt_suffix(c)),
+        None => args.system_prompt,
+    };
 
     // Keep the sub-agent's internal stream private. Its final message is returned
     // through ToolOutput and the parent emits that as its ToolCallEnd.
@@ -290,7 +409,7 @@ async fn run_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
     let sub_agent_state = Arc::new(
         agent_state
             .fork_for_subagent(&args.name)?
-            .with_system_prompts(&[Message::system(&args.system_prompt)])
+            .with_system_prompts(&[Message::system(&system_prompt)])
             .with_event_sender(sub_event_tx),
     );
 
@@ -302,7 +421,49 @@ async fn run_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
     let message = session
         .last_agent_message()
         .context("sub-agent completed without an agent message")?;
-    Ok(ToolOutput::text(message))
+    let output = match &args.output_contract {
+        Some(contract) => validate_output_contract(&message, contract).map_err(|e| anyhow::anyhow!(e))?,
+        None => message,
+    };
+    Ok(ToolOutput::text(output))
+}
+
+#[cfg(test)]
+mod output_contract_tests {
+    use super::*;
+
+    #[test]
+    fn validates_raw_and_fenced_json_contracts() {
+        let contract = OutputContract {
+            required_keys: vec!["status".into(), "summary".into()],
+            max_bytes: Some(256),
+            require_json: true,
+        };
+        let ok = validate_output_contract(r#"{"status":"ok","summary":"done"}"#, &contract).unwrap();
+        assert_eq!(ok, r#"{"status":"ok","summary":"done"}"#);
+
+        let fenced = "```json\n{\n  \"status\": \"ok\",\n  \"summary\": \"trimmed\"\n}\n```";
+        assert_eq!(
+            validate_output_contract(fenced, &contract).unwrap(),
+            r#"{"status":"ok","summary":"trimmed"}"#
+        );
+    }
+
+    #[test]
+    fn rejects_missing_key_and_oversized_output() {
+        let contract = OutputContract {
+            required_keys: vec!["status".into(), "summary".into()],
+            max_bytes: Some(32),
+            require_json: true,
+        };
+        let missing = validate_output_contract(r#"{"status":"ok"}"#, &contract).unwrap_err();
+        assert!(missing.contains("summary"), "{missing}");
+
+        let too_big =
+            validate_output_contract(r#"{"status":"ok","summary":"this exceeds thirty two bytes"}"#, &contract)
+                .unwrap_err();
+        assert!(too_big.contains("max_bytes"), "{too_big}");
+    }
 }
 
 #[cfg(test)]
