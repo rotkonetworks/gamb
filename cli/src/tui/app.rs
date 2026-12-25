@@ -205,6 +205,7 @@ impl App {
             model_named,
             effort,
             web_search,
+            ..
         } = client;
         let recent_sessions = session_picker::recent(&store, &cwd, &session_id);
         Self {
@@ -335,6 +336,8 @@ impl App {
             model_named: self.model_named,
             effort: self.effort.clone(),
             web_search: self.web_search,
+            provider: None,
+            harness: crate::spawn::active_harness(),
         }
     }
 
@@ -601,6 +604,8 @@ pub(crate) mod test_support {
                 model_named: false,
                 effort: None,
                 web_search: true,
+                provider: None,
+                harness: sakanacode_core::harness::HarnessProfile::Gamb,
             },
             Arc::new(SessionStore::in_memory()),
         )

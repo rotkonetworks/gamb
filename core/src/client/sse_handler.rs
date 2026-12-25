@@ -148,6 +148,101 @@ where
                 self.error = Some(incomplete_error(&event));
                 return true;
             }
+            // Anthropic `/v1/messages` streaming events
+            Some("message_start") => {
+                if let Some(msg) = event.get("message") {
+                    if let Some(id) = msg.get("id").and_then(Value::as_str) {
+                        self.response_id = Some(id.to_owned());
+                    }
+                    if let Some(u) = msg.get("usage") {
+                        let input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        let cache_read = u
+                            .get("cache_read_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let cache_create = u
+                            .get("cache_creation_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                        let prompt_tokens = input + cache_read + cache_create;
+                        self.usage = Some(Usage {
+                            prompt_tokens,
+                            completion_tokens: output,
+                            total_tokens: prompt_tokens + output,
+                            cached_prompt_tokens: cache_read,
+                        });
+                    }
+                }
+            }
+            Some("content_block_start") => {
+                let index = event.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if let Some(block) = event.get("content_block") {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        let acc = self.tool_calls.entry(index).or_default();
+                        if let Some(id) = block.get("id").and_then(Value::as_str) {
+                            acc.id = id.to_owned();
+                        }
+                        if let Some(name) = block.get("name").and_then(Value::as_str) {
+                            acc.name = name.to_owned();
+                        }
+                    }
+                }
+            }
+            Some("content_block_delta") => {
+                let index = event.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if let Some(delta) = event.get("delta") {
+                    match delta.get("type").and_then(Value::as_str) {
+                        Some("text_delta") => {
+                            if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                                if !text.is_empty() {
+                                    self.emit_content_text(text);
+                                }
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            if let Some(thinking) = delta.get("thinking").and_then(Value::as_str) {
+                                if !thinking.is_empty() {
+                                    self.emit_reasoning_text(thinking);
+                                }
+                            }
+                        }
+                        Some("input_json_delta") => {
+                            if let Some(partial) =
+                                delta.get("partial_json").and_then(Value::as_str)
+                            {
+                                self.tool_calls
+                                    .entry(index)
+                                    .or_default()
+                                    .arguments
+                                    .push_str(partial);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("message_delta") => {
+                if let Some(out) = event
+                    .pointer("/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                {
+                    let mut u = self.usage.unwrap_or(Usage {
+                        prompt_tokens: 0,
+                        completion_tokens: 0,
+                        total_tokens: 0,
+                        cached_prompt_tokens: 0,
+                    });
+                    u.completion_tokens = out;
+                    u.total_tokens = u.prompt_tokens + out;
+                    self.usage = Some(u);
+                }
+            }
+            Some("message_stop") => {
+                self.flush_think_buf();
+                self.completed = true;
+                return true;
+            }
             _ => {}
         }
         false
@@ -586,5 +681,35 @@ mod tests {
         let message = acc.into_message();
         assert_eq!(message.response_items[0]["id"], "rs_1");
         assert_eq!(message.to_response_items(), message.response_items);
+    }
+
+    #[test]
+    fn ingest_anthropic_messages_stream_text_thinking_tool_and_usage() {
+        let mut acc = StreamAccumulator::new(NullHandler);
+        assert!(!acc.ingest(
+            r#"data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":100,"cache_read_input_tokens":40,"cache_creation_input_tokens":10,"output_tokens":1}}}"#
+        ));
+        acc.ingest(r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#);
+        acc.ingest(r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}"#);
+        acc.ingest(r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#);
+        acc.ingest(r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ok"}}"#);
+        acc.ingest(r#"data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_9","name":"bash","input":{}}}"#);
+        acc.ingest(r#"data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"pwd\"}"}}"#);
+        acc.ingest(r#"data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":25}}"#);
+        assert!(acc.ingest(r#"data: {"type":"message_stop"}"#));
+        assert!(acc.is_complete());
+        let reply = acc.into_reply();
+        assert_eq!(reply.message().response_id.as_deref(), Some("msg_1"));
+        assert_eq!(reply.message().content.as_deref(), Some("ok"));
+        let calls = reply.message().tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "toolu_9");
+        assert_eq!(calls[0].function.name, "bash");
+        assert_eq!(calls[0].function.arguments, r#"{"command":"pwd"}"#);
+        let usage = reply.usage().unwrap();
+        assert_eq!(usage.prompt_tokens, 150);
+        assert_eq!(usage.cached_prompt_tokens, 40);
+        assert_eq!(usage.completion_tokens, 25);
+        assert_eq!(usage.total_tokens, 175);
     }
 }

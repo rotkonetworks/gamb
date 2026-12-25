@@ -28,6 +28,7 @@ mod prefs;
 mod promotion_credit;
 mod sessions;
 mod spawn;
+mod topup;
 mod tui;
 mod update;
 mod web_search;
@@ -98,11 +99,22 @@ async fn run(args: Cli) -> Result<()> {
         ],
         &model_catalog::model_ids(),
     );
+    let harness = match args.harness.as_deref() {
+        Some(raw) => sakanacode_core::harness::HarnessProfile::parse(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown harness `{raw}` (expected: gamb, pi, codex, claude, agy)"
+            )
+        })?,
+        None => sakanacode_core::harness::HarnessProfile::Gamb,
+    };
+    spawn::set_active_harness(harness);
     let client = spawn::ClientSettings {
         model,
         model_named,
         effort,
         web_search,
+        provider: args.provider.clone(),
+        harness,
     };
 
     // `-C/--cwd`: the workspace subcommands report on (and, later, the
@@ -116,7 +128,10 @@ async fn run(args: Cli) -> Result<()> {
     let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
     let mode = args.sandbox_mode();
     let allow_network = !args.deny_network;
-    let engine = args.engine.clone();
+    let engine = args.engine.clone().or_else(|| {
+        (harness == sakanacode_core::harness::HarnessProfile::Antigravity)
+            .then(|| "agy".to_owned())
+    });
     // `-p [PROMPT]` is the exec shorthand; clap rejects combining it with a
     // subcommand, so it never replaces one.
     let command = match args.prompt {
@@ -144,6 +159,23 @@ async fn run(args: Cli) -> Result<()> {
             .await
         }
         Some(Command::Login { manual, browser }) => {
+            // OpenRouter 1-click browser PKCE login when `--provider openrouter`.
+            if args
+                .provider
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("openrouter"))
+                && !manual
+            {
+                let console = providers::by_id("openrouter")
+                    .and_then(|p| p.openrouter_console_url().map(str::to_owned))
+                    .unwrap_or_else(|| "https://openrouter.ai".to_owned());
+                let key =
+                    sakanacode_core::login::openrouter_pkce_login(&console, !browser_unavailable() || browser)
+                        .await?;
+                let store = sakanacode_core::credentials::store_api_key(&key)?;
+                eprintln!("OpenRouter connected. Key saved to {store}.");
+                return Ok(());
+            }
             // Browser flow by default; paste-a-key on `--manual`, when the
             // provider has no browser flow, or when no local browser can reach
             // this host and `--browser` does not force it.
@@ -164,6 +196,12 @@ async fn run(args: Cli) -> Result<()> {
             Ok(())
         }
         Some(Command::Logout) => logout(),
+        Some(Command::Topup {
+            service,
+            zec,
+            link,
+            no_open,
+        }) => topup::run(service.as_deref(), zec, link.as_deref(), no_open).await,
         Some(Command::Module { cmd }) => match cmd {
             ModuleCmd::List { verbose } => module::list(&cwd, verbose, args.json),
             ModuleCmd::Check { manifest } => module::check(&cwd, &manifest),

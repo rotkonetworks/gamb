@@ -22,6 +22,14 @@ path = "src/main.rs"
 name = "gamb-mcp"
 path = "src/bin/gamb-mcp.rs"
 
+[[bin]]
+name = "glimmer-watch"
+path = "src/bin/glimmer-watch.rs"
+
+[[bin]]
+name = "glimmer-bench"
+path = "src/bin/glimmer-bench.rs"
+
 [features]
 
 # Off by default: without a stable Apple code signature, the keychain prompts 

@@ -235,6 +235,11 @@ pub struct AgentState {
     session_store: Option<Arc<SessionStore>>,
     /// Additional slash commands that middleware can handle.
     ext_cmds: Mutex<Vec<ExtCmd>>,
+    /// Active native harness profile (system prompt + optional tool filter).
+    harness: crate::harness::HarnessProfile,
+    /// Whether [`Self::with_harness`] was called explicitly (applying harness
+    /// middleware overrides on both `with_harness` and subsequent `with_cwd`).
+    harness_configured: bool,
 }
 
 impl AgentState {
@@ -279,6 +284,8 @@ impl AgentState {
             session_store: None,
             // Users cannot type slash commands to a sub-agent.
             ext_cmds: Mutex::new(Vec::new()),
+            harness: self.harness,
+            harness_configured: self.harness_configured,
         })
     }
 
@@ -309,6 +316,8 @@ impl AgentState {
             parent_agent: None,
             session_store: None,
             ext_cmds: Mutex::new(Vec::new()),
+            harness: crate::harness::HarnessProfile::Gamb,
+            harness_configured: false,
         }
     }
 
@@ -352,6 +361,8 @@ impl AgentState {
                 parent_agent: None,
                 session_store: None,
                 ext_cmds: Mutex::new(Vec::new()),
+                harness: crate::harness::HarnessProfile::Gamb,
+                harness_configured: false,
             }),
             rx,
         )
@@ -388,9 +399,32 @@ impl AgentState {
                 parent_agent: None,
                 session_store: None,
                 ext_cmds: Mutex::new(Vec::new()),
+                harness: crate::harness::HarnessProfile::Gamb,
+                harness_configured: false,
             }),
             rx,
         )
+    }
+
+    /// Configure the initial native harness profile (prompt + optional tool filter
+    /// + middleware overrides).
+    pub fn with_harness(mut self, harness: crate::harness::HarnessProfile) -> Self {
+        self.harness = harness;
+        self.harness_configured = true;
+        self.system_prompts = Arc::from([Message::system(harness.system_prompt())]);
+        let mut config = middleware_config_from_cwd(&self.cwd);
+        apply_harness_middleware_overrides(&mut config, harness);
+        self.middleware_host = Arc::new(MiddlewareHost::from_config(
+            self.client.clone(),
+            &self.cwd,
+            &config,
+        ));
+        self
+    }
+
+    /// Return the configured initial native harness profile.
+    pub const fn harness(&self) -> crate::harness::HarnessProfile {
+        self.harness
     }
 
     /// Current top-level agent profile: existing prompt, existing tools, and the
@@ -409,7 +443,10 @@ impl AgentState {
 
     pub fn with_cwd(mut self, cwd: &Path) -> Self {
         self.cwd = cwd.to_owned();
-        let config = middleware_config_from_cwd(cwd);
+        let mut config = middleware_config_from_cwd(cwd);
+        if self.harness_configured {
+            apply_harness_middleware_overrides(&mut config, self.harness);
+        }
         self.middleware_host = Arc::new(MiddlewareHost::from_config(
             self.client.clone(),
             cwd,
@@ -861,6 +898,18 @@ pub(crate) async fn run_sub_agent(
     Ok(session)
 }
 
+fn apply_harness_middleware_overrides(
+    config: &mut MiddlewareActivation,
+    harness: crate::harness::HarnessProfile,
+) {
+    for module_id in harness.disabled_middlewares() {
+        config
+            .module_activation_flags
+            .entry((*module_id).to_owned())
+            .or_insert(false);
+    }
+}
+
 fn middleware_config_from_cwd(cwd: &Path) -> MiddlewareActivation {
     let config_path = project_config_path(cwd);
     MiddlewareActivation::load(&config_path).unwrap_or_else(|error| {
@@ -1090,5 +1139,26 @@ mod tests {
         task.await.unwrap().unwrap();
 
         assert_eq!(state.sub_task_count(), 1);
+    }
+
+    #[test]
+    fn with_harness_pi_disables_prompt_and_overhead_middlewares() {
+        let cwd = tempfile::tempdir().unwrap();
+        let state = AgentState::default_with_client(LlmClient::new_null())
+            .with_cwd(cwd.path())
+            .with_harness(crate::harness::HarnessProfile::Pi);
+
+        assert!(!state
+            .middleware_host
+            .is_module_enabled("@std/base-system-prompt"));
+        assert!(!state
+            .middleware_host
+            .is_module_enabled("@std/read-before-write"));
+        assert!(!state
+            .middleware_host
+            .is_module_enabled("@std/session-title"));
+        assert!(!state
+            .middleware_host
+            .is_module_enabled("@std/skills-loader"));
     }
 }

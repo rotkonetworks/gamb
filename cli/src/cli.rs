@@ -63,6 +63,15 @@ pub struct Cli {
     #[arg(long, value_name = "ENGINE", global = true)]
     pub engine: Option<String>,
 
+    /// Native harness profile: `gamb`, `pi`, `codex`, `claude`, or `agy`.
+    #[arg(long, value_name = "HARNESS", global = true)]
+    pub harness: Option<String>,
+
+    /// Provider id from bundled/user `providers.json` (`local`, `venice`,
+    /// `openrouter`, `anthropic`, `openai`, `sakana`).
+    #[arg(long, value_name = "PROVIDER", global = true)]
+    pub provider: Option<String>,
+
     /// Working directory the commands report on.
     #[arg(
         short = 'C',
@@ -158,6 +167,20 @@ pub enum Command {
     },
     /// Remove the stored API key from this machine.
     Logout,
+    /// Top up Venice AI or OpenRouter credits (including Zcash via ROZO Checkout).
+    Topup {
+        /// Target service: `venice` (default) or `openrouter`.
+        service: Option<String>,
+        /// Open Zcash (ZEC) checkout (`https://checkout.rozo.ai/zec`).
+        #[arg(long)]
+        zec: bool,
+        /// Coinbase payment link (`https://payments.coinbase.com/...`) to copy and pay.
+        #[arg(long, value_name = "URL")]
+        link: Option<String>,
+        /// Print URLs without launching a browser.
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Inspect and validate the project's wasm middleware modules.
     Module {
         #[command(subcommand)]

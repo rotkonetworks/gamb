@@ -36,11 +36,43 @@ pub struct ClientSettings {
     /// `None` only when the model offers none.
     pub effort: Option<String>,
     pub web_search: bool,
+    /// Optional provider id from bundled/user `providers.json`.
+    pub provider: Option<String>,
+    /// Native harness profile (`gamb`, `pi`, `codex`, `claude`, `agy`).
+    pub harness: sakanacode_core::harness::HarnessProfile,
 }
 
 impl ClientSettings {
     pub fn client(&self) -> Result<LlmClient> {
-        Ok(LlmClient::from_env()?
+        let base_client = if let Some(provider_id) = self.provider.as_deref() {
+            let p = sakanacode_core::providers::by_id(provider_id)
+                .with_context(|| format!("unknown provider `{provider_id}` (try: local, venice, openrouter, anthropic, openai, sakana)"))?;
+            let api_key = p
+                .api_key_from_env()
+                .or_else(|| {
+                    if p.is_loopback() {
+                        Some(String::new())
+                    } else {
+                        sakanacode_core::credentials::load_api_key()
+                    }
+                })
+                .unwrap_or_default();
+            if !p.is_loopback() && api_key.trim().is_empty() {
+                let hint = p
+                    .api_key_url
+                    .as_deref()
+                    .map_or_else(String::new, |u| format!(" (get a key at {u})"));
+                anyhow::bail!(
+                    "no API key found for provider `{}`{hint}",
+                    p.id
+                );
+            }
+            LlmClient::new_http(p.resolved_base_url(), api_key, &self.model)
+                .with_wire_api(p.wire_api())
+        } else {
+            LlmClient::from_env()?
+        };
+        Ok(base_client
             .with_model(&self.model)
             .with_reasoning_effort(self.effort.as_deref().unwrap_or_default())
             .with_web_search(self.web_search))
@@ -375,6 +407,20 @@ fn agent_state(
         .with_cwd(cwd)
         .with_engine_builder(engine)
         .with_session_store(store)
+        .with_harness(active_harness())
+}
+
+static ACTIVE_HARNESS: std::sync::RwLock<sakanacode_core::harness::HarnessProfile> =
+    std::sync::RwLock::new(sakanacode_core::harness::HarnessProfile::Gamb);
+
+/// Set the default native harness profile for sessions spawned in this process.
+pub fn set_active_harness(profile: sakanacode_core::harness::HarnessProfile) {
+    *ACTIVE_HARNESS.write().unwrap() = profile;
+}
+
+/// Return the default native harness profile for sessions spawned in this process.
+pub fn active_harness() -> sakanacode_core::harness::HarnessProfile {
+    *ACTIVE_HARNESS.read().unwrap()
 }
 
 #[cfg(test)]

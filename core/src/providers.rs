@@ -33,6 +33,9 @@ enum Login {
     Sakana {
         console_url: String,
     },
+    OpenRouterPkce {
+        console_url: String,
+    },
 }
 
 /// Struct contains environment variable keys for overriding variables.
@@ -68,6 +71,7 @@ enum QuotaMethod {
     #[default]
     Unknown,
     Sakana,
+    OpenRouter,
 }
 
 /// Pay-as-you-go balance, in micro-USD.
@@ -154,12 +158,21 @@ pub struct Provider {
     /// Currently only supported for sakana providers.
     #[serde(default)]
     login: Login,
-    /// Wire protocol (`"responses"` or `"chat_completions"`).
+    /// Wire protocol (`"responses"`, `"chat_completions"`, or `"anthropic_messages"`).
     #[serde(default)]
     wire_api: Option<String>,
     /// Method for querying the user's quota.
     #[serde(default)]
     quota: QuotaMethod,
+    /// Optional human-friendly display name.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Optional URL where users can manage API keys.
+    #[serde(default)]
+    pub api_key_url: Option<String>,
+    /// Optional URL where users can top up credits / generate crypto invoices.
+    #[serde(default)]
+    pub topup_url: Option<String>,
 }
 
 impl Provider {
@@ -205,6 +218,12 @@ impl Provider {
                 || raw.eq_ignore_ascii_case("chat-completions")
             {
                 return crate::client::http::WireApi::ChatCompletions;
+            }
+            if raw.eq_ignore_ascii_case("anthropic")
+                || raw.eq_ignore_ascii_case("anthropic_messages")
+                || raw.eq_ignore_ascii_case("anthropic-messages")
+            {
+                return crate::client::http::WireApi::AnthropicMessages;
             }
             return crate::client::http::WireApi::Responses;
         }
@@ -312,6 +331,44 @@ impl Provider {
         Ok(quota)
     }
 
+    async fn quota_by_openrouter_api(&self, api_key: &str) -> Result<Quota, LlmError> {
+        let request = self
+            .new_request(api_key, "credits")
+            .timeout(QUERY_QUOTA_TIMEOUT);
+        let response = request
+            .send()
+            .await
+            .map_err(|e| LlmError::Transport(format!("query openrouter credits: {e}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(LlmError::from_http_status(status.as_u16(), body, None));
+        }
+        let val: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| LlmError::Transport(format!("query openrouter credits: bad response: {e}")))?;
+        let total = val.pointer("/data/total_credits").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+        let used = val.pointer("/data/total_usage").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+        let avail_micro = ((total - used) * 1_000_000.0).round() as i64;
+        Ok(Quota {
+            billing_mode: BillingMode::Payg,
+            window_usage: None,
+            weekly_usage: None,
+            pay_as_you_go: Some(PaygUsage {
+                available_amount_micro_usd: avail_micro,
+            }),
+        })
+    }
+
+    /// Return the OpenRouter console URL if this provider uses OpenRouter PKCE login.
+    pub fn openrouter_console_url(&self) -> Option<&str> {
+        match &self.login {
+            Login::OpenRouterPkce { console_url } => Some(console_url.as_str()),
+            _ => None,
+        }
+    }
+
     /// Return the Sakana AI console URL when this provider uses Sakana AI login.
     ///
     /// This URL can be overridden by the environmental variable
@@ -346,6 +403,13 @@ impl Provider {
                 log::warn!("sakanacode: can't query quota: {e}");
                 Quota::unknown()
             }),
+            QuotaMethod::OpenRouter => self
+                .quota_by_openrouter_api(api_key)
+                .await
+                .unwrap_or_else(|e| {
+                    log::warn!("gamb: can't query openrouter credits: {e}");
+                    Quota::unknown()
+                }),
         }
     }
 }
@@ -405,6 +469,28 @@ impl RoleRouter {
 pub fn parse_all_providers(text: &str) -> anyhow::Result<Vec<Provider>> {
     let file: ProvidersFile = serde_json::from_str(text)?;
     Ok(file.providers)
+}
+
+/// Return all known providers (user file entries override bundled entries by id).
+pub fn all() -> Vec<Provider> {
+    let mut out = parse_all_providers(BUNDLED_FILE).expect("bundled providers.json parses");
+    if let Some(user_text) = file_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+        if let Ok(user_providers) = parse_all_providers(&user_text) {
+            for up in user_providers {
+                if let Some(slot) = out.iter_mut().find(|p| p.id == up.id) {
+                    *slot = up;
+                } else {
+                    out.push(up);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Look up a provider by id across user and bundled `providers.json`.
+pub fn by_id(id: &str) -> Option<Provider> {
+    all().into_iter().find(|p| p.id.eq_ignore_ascii_case(id))
 }
 
 /// The active provider, read once per process.
@@ -538,10 +624,20 @@ mod tests {
             {"id": "c", "base_url": "https://c.invalid", "reasoning_efforts": []}
         ]}"#;
         assert_eq!(api_key_envs_in(listed), ["A_API_KEY", "B_API_KEY"]);
-        assert_eq!(
-            api_key_envs_in(BUNDLED_FILE),
-            ["GAMB_API_KEY", "SAKANA_API_KEY"]
-        );
+        let bundled_envs = api_key_envs_in(BUNDLED_FILE);
+        for expected in [
+            "GAMB_API_KEY",
+            "SAKANA_API_KEY",
+            "VENICE_API_KEY",
+            "OPENROUTER_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+        ] {
+            assert!(
+                bundled_envs.iter().any(|k| k == expected),
+                "missing {expected} in {bundled_envs:?}"
+            );
+        }
         assert!(api_key_envs_in("{ not json").is_empty());
     }
 
@@ -895,5 +991,21 @@ mod tests {
         assert_eq!(router.resolve(ModelRole::Worker), Some(&worker));
         assert_eq!(router.resolve(ModelRole::Critic), Some(&main));
         assert_eq!(router.resolve(ModelRole::Compact), Some(&main));
+    }
+
+    #[test]
+    fn bundled_providers_include_major_labs_and_privacy_endpoints() {
+        let all = parse_all_providers(BUNDLED_FILE).unwrap();
+        let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
+        for want in ["local", "venice", "openrouter", "anthropic", "openai", "sakana"] {
+            assert!(ids.contains(&want), "missing provider {want}");
+        }
+        let ant = all.iter().find(|p| p.id == "anthropic").unwrap();
+        assert_eq!(ant.wire_api(), crate::client::http::WireApi::AnthropicMessages);
+        let ven = all.iter().find(|p| p.id == "venice").unwrap();
+        assert_eq!(ven.wire_api(), crate::client::http::WireApi::ChatCompletions);
+        let or = all.iter().find(|p| p.id == "openrouter").unwrap();
+        assert_eq!(or.openrouter_console_url(), Some("https://openrouter.ai"));
+        assert_eq!(or.topup_url.as_deref(), Some("https://openrouter.ai/credits"));
     }
 }

@@ -12,6 +12,7 @@
 //! is append-only — compaction (§4) appends a record (raw messages stay), it
 //! never rewrites earlier lines. Resume folds at the latest compaction.
 
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::client::message::Message;
 use crate::constants::path::{GAMB_DIR, LEGACY_SAKANA_DIR, SESSIONS_SUBDIR};
@@ -351,30 +353,43 @@ impl Transcript {
     }
 }
 
-/// Where `cwd`'s transcripts live: `<cwd>/.gamb/sessions/`, or the
-/// pre-rebrand `<cwd>/.sakana/sessions/` when `.gamb` does not exist yet, so
-/// sessions written before the rename stay openable until a new write flips
-/// the workspace over to `.gamb`.
-pub fn sessions_dir(cwd: &Path) -> PathBuf {
-    let new = cwd.join(GAMB_DIR).join(SESSIONS_SUBDIR);
-    if new.exists() {
-        new
-    } else {
-        let legacy = cwd.join(LEGACY_SAKANA_DIR).join(SESSIONS_SUBDIR);
-        if legacy.exists() {
-            legacy
-        } else {
-            new
-        }
+fn out_of_tree_sessions_dir_with_home(cwd: &Path, home: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let mut slug = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(&mut slug, "{b:02x}");
     }
+    home.join("projects").join(slug).join(SESSIONS_SUBDIR)
 }
 
-/// Every sessions directory under `cwd` that may hold transcripts: `.gamb`
-/// first, then the pre-rebrand `.sakana` when it exists. Listing passes
-/// sweep both, so sessions written under either name are found even after
-/// the workspace flipped over to `.gamb`.
+fn out_of_tree_sessions_dir(cwd: &Path) -> Option<PathBuf> {
+    crate::project_config::global_config_dir_for_write()
+        .map(|home| out_of_tree_sessions_dir_with_home(cwd, &home))
+}
+
+/// Where `cwd`'s transcripts live: the first existing directory in
+/// [`sessions_dirs`], else [`sessions_dir_for_write`].
+pub fn sessions_dir(cwd: &Path) -> PathBuf {
+    sessions_dirs(cwd)
+        .into_iter()
+        .find(|dir| dir.exists())
+        .unwrap_or_else(|| sessions_dir_for_write(cwd))
+}
+
+/// Every sessions directory for `cwd` that may hold transcripts: out-of-tree
+/// `$GAMB_HOME/projects/<hash>/sessions/` first (when available), then
+/// `<cwd>/.gamb/sessions/`, then `<cwd>/.sakana/sessions/` when it exists.
 pub fn sessions_dirs(cwd: &Path) -> Vec<PathBuf> {
-    let mut dirs = vec![cwd.join(GAMB_DIR).join(SESSIONS_SUBDIR)];
+    let mut dirs = Vec::with_capacity(3);
+    let out_of_tree = out_of_tree_sessions_dir(cwd);
+    if let Some(ref dir) = out_of_tree {
+        dirs.push(dir.clone());
+    }
+    let in_repo = cwd.join(GAMB_DIR).join(SESSIONS_SUBDIR);
+    if out_of_tree.is_none() || in_repo.exists() {
+        dirs.push(in_repo);
+    }
     let legacy = cwd.join(LEGACY_SAKANA_DIR).join(SESSIONS_SUBDIR);
     if legacy.exists() {
         dirs.push(legacy);
@@ -382,15 +397,25 @@ pub fn sessions_dirs(cwd: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// The sessions directory for writing: always `<cwd>/.gamb/sessions/`.
+/// The sessions directory for writing: `$GAMB_HOME/projects/<hash>/sessions/`
+/// when a global home is configured (keeping git repos clean), falling back to
+/// `<cwd>/.gamb/sessions/` (including under unit tests).
 pub fn sessions_dir_for_write(cwd: &Path) -> PathBuf {
-    cwd.join(GAMB_DIR).join(SESSIONS_SUBDIR)
+    out_of_tree_sessions_dir(cwd).unwrap_or_else(|| cwd.join(GAMB_DIR).join(SESSIONS_SUBDIR))
 }
 
-/// Path of the transcript file for `session_id` under `cwd`, resolving the
-/// directory through [`sessions_dir`].
+/// Path of the transcript file for `session_id`, searching [`sessions_dirs`]
+/// for an existing transcript and otherwise returning the path under
+/// [`sessions_dir_for_write`].
 pub fn session_file_path(cwd: &Path, session_id: &str) -> PathBuf {
-    sessions_dir(cwd).join(format!("{session_id}.jsonl"))
+    let filename = format!("{session_id}.jsonl");
+    for dir in sessions_dirs(cwd) {
+        let candidate = dir.join(&filename);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    sessions_dir_for_write(cwd).join(filename)
 }
 
 /// Path of the transcript file for `session_id`, always under
@@ -400,13 +425,12 @@ pub fn session_file_path_for_write(cwd: &Path, session_id: &str) -> PathBuf {
 }
 
 /// Remove the transcript and everything beside it under the session's id,
-/// the `<id>.files` directory included. Sweeps both the `.gamb` and the
-/// pre-rebrand `.sakana` sessions directories, so a session deleted after
-/// the workspace flipped over does not leave legacy files behind.
+/// the `<id>.files` directory included. Sweeps all directories in
+/// [`sessions_dirs`].
 pub fn remove_session_files(cwd: &Path, session_id: &str) -> std::io::Result<()> {
     let prefix = format!("{session_id}.");
-    for dir in [GAMB_DIR, LEGACY_SAKANA_DIR] {
-        let Ok(entries) = std::fs::read_dir(cwd.join(dir).join(SESSIONS_SUBDIR)) else {
+    for dir in sessions_dirs(cwd) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -1359,5 +1383,27 @@ mod tests {
         assert_ne!(a, b);
         // Millis prefix keeps ids lexicographically time-ordered.
         assert!(a.len() >= 13 && a.contains('-'));
+    }
+
+    #[test]
+    fn out_of_tree_sessions_dir_is_outside_cwd_and_deterministic() {
+        let cwd = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let a = out_of_tree_sessions_dir_with_home(cwd.path(), home.path());
+        let b = out_of_tree_sessions_dir_with_home(cwd.path(), home.path());
+        let c = out_of_tree_sessions_dir_with_home(other.path(), home.path());
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.starts_with(home.path().join("projects")));
+        assert!(!a.starts_with(cwd.path()));
+        assert_eq!(a.file_name().and_then(|n| n.to_str()), Some("sessions"));
+        let slug = a
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap();
+        assert_eq!(slug.len(), 16);
+        assert!(slug.chars().all(|ch| ch.is_ascii_hexdigit()));
     }
 }

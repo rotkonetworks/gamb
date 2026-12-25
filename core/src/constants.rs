@@ -100,9 +100,12 @@ pub(crate) mod agent {
     /// The `base_system_prompt` middleware replaces it before a model call
     /// when active. This text reaches the model when the middleware is disabled
     /// or produces no replacement. Sub-agents use their caller's prompt.
-    pub const DEFAULT_SYSTEM_PROMPT: &str = "You are SakanaCode, a coding agent. \
-Use the provided tools to inspect and modify the workspace. \
-Keep working until the task is done, then give a short final answer.";
+    pub const DEFAULT_SYSTEM_PROMPT: &str = "You are gamb, a fast, thorough coding agent. \
+Batch read-only inspections into one shell command, keep changes minimal and clean, \
+and use the provided tools directly. \
+ALWAYS run ONE verification command covering every requirement before giving your final answer — never stop early with untested or broken state. \
+If a tool call fails, read the error and change approach instead of repeating the same call. \
+Keep reasoning and your final reply concise with what changed and what passed.";
 
     /// Soft limit on concurrent tasks, including the root agent.
     ///

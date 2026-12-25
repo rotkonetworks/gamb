@@ -351,8 +351,10 @@ mod tests {
         .unwrap();
         assert_eq!(out.exit_code, Some(0));
         let dropped = 2_000_000 - CAPTURE_MAX_BYTES;
+        let head_kept = CAPTURE_MAX_BYTES / 4;
+        let tail_kept = CAPTURE_MAX_BYTES - head_kept;
         assert!(out.output.contains(&format!(
-            "[stdout capture capped: kept first {CAPTURE_MAX_BYTES} of 2000000 bytes, {dropped} bytes dropped]"
+            "[stdout capture capped: kept first {head_kept} + last {tail_kept} of 2000000 bytes, {dropped} bytes dropped]"
         )));
         assert!(out.output.contains("tail-err"));
         // Retained size is the cap plus small fixed overhead (exit-code line,

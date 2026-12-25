@@ -50,6 +50,7 @@ pub mod fleet_scheduler;
 pub mod memory_index;
 pub mod effect_journal;
 pub mod gatelog;
+pub mod harness;
 pub mod bounded_memory;
 pub mod agent_mode;
 pub mod skill_gate;

@@ -72,28 +72,39 @@ fn write_atomic_with(path: &Path, contents: &[u8], private: bool) -> io::Result<
     result
 }
 
-/// Process output captured up to a byte cap.
+/// Process output captured up to a byte cap, preserving BOTH the head (25%)
+/// and the tail (75%) so compiler errors and test summaries at the end of a
+/// noisy command are never discarded.
 pub struct CappedCapture {
-    kept: Vec<u8>,
+    head: Vec<u8>,
+    tail: Vec<u8>,
     total: u64,
 }
 
 impl CappedCapture {
-    /// Render the captured text with a truncation note.
+    /// Render the captured text with a truncation note when bytes were dropped.
     ///
     /// `name` labels the stream in the note, such as `stdout` or `stderr`.
     pub fn render(&self, name: &str) -> String {
-        let text = String::from_utf8_lossy(&self.kept);
-        let dropped = self.total - self.kept.len() as u64;
+        let kept_len = self.head.len() + self.tail.len();
+        let dropped = self.total.saturating_sub(kept_len as u64);
         if dropped == 0 {
-            text.into_owned()
-        } else {
-            format!(
-                "{text}\n[{name} capture capped: kept first {} of {} bytes, {dropped} bytes dropped]\n",
-                self.kept.len(),
-                self.total,
-            )
+            if self.tail.is_empty() {
+                return String::from_utf8_lossy(&self.head).into_owned();
+            }
+            let mut combined = Vec::with_capacity(kept_len);
+            combined.extend_from_slice(&self.head);
+            combined.extend_from_slice(&self.tail);
+            return String::from_utf8_lossy(&combined).into_owned();
         }
+        let head_text = String::from_utf8_lossy(&self.head);
+        let tail_text = String::from_utf8_lossy(&self.tail);
+        format!(
+            "{head_text}\n[{name} capture capped: kept first {} + last {} of {} bytes, {dropped} bytes dropped]\n{tail_text}",
+            self.head.len(),
+            self.tail.len(),
+            self.total,
+        )
     }
 }
 
@@ -118,10 +129,22 @@ pub async fn read_capped<R>(
 where
     R: AsyncRead + Unpin,
 {
+    let head_cap = if cap == usize::MAX {
+        usize::MAX
+    } else {
+        cap / 4
+    };
+    let tail_cap = if cap == usize::MAX {
+        0
+    } else {
+        cap.saturating_sub(head_cap)
+    };
     let mut capture = CappedCapture {
-        kept: Vec::new(),
+        head: Vec::new(),
+        tail: Vec::new(),
         total: 0,
     };
+    let mut capped = false;
     let Some(mut stream) = stream else {
         return Ok(capture);
     };
@@ -138,9 +161,46 @@ where
         sink(&String::from_utf8_lossy(&held[..whole]));
         held.drain(..whole);
         capture.total += n as u64;
-        let room = cap.saturating_sub(capture.kept.len());
-        if room > 0 {
-            capture.kept.extend_from_slice(&chunk[..n.min(room)]);
+
+        let slice = &chunk[..n];
+        if head_cap == usize::MAX {
+            capture.head.extend_from_slice(slice);
+            continue;
+        }
+        if !capped && capture.head.len() + slice.len() <= head_cap {
+            capture.head.extend_from_slice(slice);
+            continue;
+        }
+        let head_room = head_cap.saturating_sub(capture.head.len());
+        let overflow = if head_room > 0 && !capped {
+            capture.head.extend_from_slice(&slice[..head_room]);
+            &slice[head_room..]
+        } else {
+            slice
+        };
+        if !overflow.is_empty() {
+            if !capped && capture.tail.len() + overflow.len() <= tail_cap {
+                capture.tail.extend_from_slice(overflow);
+                if capture.head.len() + capture.tail.len() >= cap {
+                    capped = true;
+                }
+            } else {
+                capped = true;
+                if tail_cap > 0 {
+                    if overflow.len() >= tail_cap {
+                        capture.tail.clear();
+                        capture
+                            .tail
+                            .extend_from_slice(&overflow[overflow.len() - tail_cap..]);
+                    } else {
+                        let excess = (capture.tail.len() + overflow.len()).saturating_sub(tail_cap);
+                        if excess > 0 {
+                            capture.tail.drain(..excess);
+                        }
+                        capture.tail.extend_from_slice(overflow);
+                    }
+                }
+            }
         }
     }
     if !held.is_empty() {
@@ -244,12 +304,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_capped_keeps_the_prefix_and_counts_dropped_bytes() {
-        let capture = read_capped(Some(&b"abcdef"[..]), 3, &|_| {}).await.unwrap();
+    async fn read_capped_keeps_the_head_and_tail_and_counts_dropped_bytes() {
+        let capture = read_capped(Some(&b"abcdefgh"[..]), 4, &|_| {}).await.unwrap();
 
         assert_eq!(
             capture.render("stdout"),
-            "abc\n[stdout capture capped: kept first 3 of 6 bytes, 3 bytes dropped]\n"
+            "a\n[stdout capture capped: kept first 1 + last 3 of 8 bytes, 4 bytes dropped]\nfgh"
         );
     }
 
@@ -315,11 +375,11 @@ mod tests {
 
         assert_eq!(
             stdout.render("stdout"),
-            "ou\n[stdout capture capped: kept first 2 of 3 bytes, 1 bytes dropped]\n"
+            "\n[stdout capture capped: kept first 0 + last 2 of 3 bytes, 1 bytes dropped]\nut"
         );
         assert_eq!(
             stderr.render("stderr"),
-            "er\n[stderr capture capped: kept first 2 of 3 bytes, 1 bytes dropped]\n"
+            "\n[stderr capture capped: kept first 0 + last 2 of 3 bytes, 1 bytes dropped]\nrr"
         );
     }
 }

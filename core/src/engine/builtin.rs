@@ -94,6 +94,9 @@ pub async fn run_turn(
     let mut is_err: bool = false;
     // Off once compaction can't get under the limit, so steps aren't all re-summarized.
     let mut compaction_helps = true;
+    // Track consecutive identical failing tool calls to avoid infinite retry loops.
+    let mut last_failed_key: Option<(String, u64)> = None;
+    let mut failed_repeat_count: usize = 0;
 
     loop {
         if cancel.is_cancelled() {
@@ -154,20 +157,57 @@ pub async fn run_turn(
         }
         let batch = calls.into_iter().map(|call| {
             let lock = mutating_tool_path(&call).and_then(|p| path_locks.get(&p).cloned());
+            let key = (call.function.name.clone(), fnv1a_hash(&call.function.arguments));
             async move {
                 if cancelled {
                     session.record(Message::tool_result(call.id, "tool call aborted"));
+                    (key, false)
                 } else {
                     let _guard = match lock {
                         Some(ref m) => Some(m.lock().await),
                         None => None,
                     };
                     // A tool failure is already rendered into the result it records.
-                    let _ = session.call_tool(id, call, cancel).await;
+                    let failed = match session.call_tool(id, call, cancel).await {
+                        Ok((output, exit_code)) => {
+                            exit_code.is_some_and(|c| c != 0)
+                                || output.starts_with("Error:")
+                                || output.starts_with("Invalid JSON tool arguments")
+                        }
+                        Err(_) => true,
+                    };
+                    (key, failed)
                 }
             }
         });
-        futures::future::join_all(batch).await;
+        let outcomes = futures::future::join_all(batch).await;
+        if outcomes.len() == 1 {
+            let (key, failed) = &outcomes[0];
+            if *failed {
+                if last_failed_key.as_ref() == Some(key) {
+                    failed_repeat_count += 1;
+                } else {
+                    last_failed_key = Some(key.clone());
+                    failed_repeat_count = 1;
+                }
+                if failed_repeat_count == 2 {
+                    session.record(Message::user(
+                        "[harness guard] That exact tool call just failed twice in a row. Read the error carefully and try a different command or edit instead of repeating it unchanged.",
+                    ));
+                } else if failed_repeat_count >= 5 {
+                    session.record(Message::assistant(
+                        "Stopped after 5 identical consecutive failing tool calls. Please inspect the error output above.",
+                    ));
+                    break;
+                }
+            } else {
+                last_failed_key = None;
+                failed_repeat_count = 0;
+            }
+        } else {
+            last_failed_key = None;
+            failed_repeat_count = 0;
+        }
         // cancel will be checked at the beginning of the next iteration, so no need to check here.
     }
 
@@ -183,6 +223,15 @@ pub async fn run_turn(
     }
 }
 
+
+fn fnv1a_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
 
 /// Return the target file path for mutating file tools so concurrent calls
 /// targeting the same path serialize cleanly instead of racing.

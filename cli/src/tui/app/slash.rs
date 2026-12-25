@@ -129,6 +129,27 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: model::effort,
     },
     SlashCmd {
+        name: "harness",
+        aliases: &[],
+        desc: "Inspect or switch harness profile (gamb, pi, codex, claude, agy)",
+        needs_idle: true,
+        run: harness_cmd,
+    },
+    SlashCmd {
+        name: "provider",
+        aliases: &[],
+        desc: "List known providers (local, venice, openrouter, anthropic, openai)",
+        needs_idle: false,
+        run: provider_cmd,
+    },
+    SlashCmd {
+        name: "topup",
+        aliases: &[],
+        desc: "Venice / OpenRouter credit top-up (Zcash via checkout.rozo.ai/zec)",
+        needs_idle: false,
+        run: topup_cmd,
+    },
+    SlashCmd {
         name: "compact",
         aliases: &[],
         desc: "Compact the conversation to free up context",
@@ -290,6 +311,76 @@ fn login(app: &mut App, _args: &str) {
 
 fn exit(app: &mut App, _args: &str) {
     app.should_quit = true;
+}
+
+fn harness_cmd(app: &mut App, args: &str) {
+    use sakanacode_core::harness::HarnessProfile;
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        let current = crate::spawn::active_harness();
+        let mut lines = vec![format!("· Active harness: {}", current.name())];
+        for h in HarnessProfile::ALL {
+            let mark = if *h == current { "*" } else { " " };
+            lines.push(format!("  {mark} {:<8} {}", h.name(), h.summary()));
+        }
+        lines.push("  Switch with: /harness <name> (or launch with --harness <name>)".to_owned());
+        app.note(lines.join("\n"));
+        return;
+    }
+    let Some(profile) = HarnessProfile::parse(trimmed) else {
+        app.note(format!(
+            "· Unknown harness `{trimmed}` (expected: gamb, pi, codex, claude, agy)"
+        ));
+        return;
+    };
+    crate::spawn::set_active_harness(profile);
+    app.note(format!(
+        "· Harness switched to `{}` ({}) — applies to subsequent turns/respawns.",
+        profile.name(),
+        profile.summary()
+    ));
+}
+
+fn provider_cmd(app: &mut App, args: &str) {
+    let trimmed = args.trim();
+    let providers = sakanacode_core::providers::all();
+    if trimmed.is_empty() {
+        let mut lines = vec!["· Providers (launch with --provider <id>):".to_owned()];
+        for p in providers {
+            let name = p.display_name.as_deref().unwrap_or(&p.id);
+            lines.push(format!("  - {:<12} {:<20} {}", p.id, name, p.resolved_base_url()));
+        }
+        app.note(lines.join("\n"));
+        return;
+    }
+    match providers
+        .into_iter()
+        .find(|p| p.id.eq_ignore_ascii_case(trimmed))
+    {
+        Some(p) => {
+            let mut msg = format!(
+                "· {}: {} ({:?})",
+                p.id,
+                p.resolved_base_url(),
+                p.wire_api()
+            );
+            if let Some(u) = p.topup_url {
+                msg.push_str(&format!("\n  Top up: {u}"));
+            }
+            if let Some(u) = p.api_key_url {
+                msg.push_str(&format!("\n  API key: {u}"));
+            }
+            app.note(msg);
+        }
+        None => app.note(format!(
+            "· Unknown provider `{trimmed}` (try: local, venice, openrouter, anthropic, openai)"
+        )),
+    }
+}
+
+fn topup_cmd(app: &mut App, args: &str) {
+    let arg = (!args.trim().is_empty()).then_some(args.trim());
+    app.note(crate::topup::tui_summary(arg));
 }
 
 /// Parse a composer line into a slash command name and its argument.

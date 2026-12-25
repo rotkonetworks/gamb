@@ -175,6 +175,10 @@ pub struct Session {
     autonomy: Autonomy,
     /// Agent state
     agent_state: Arc<AgentState>,
+    /// Active harness profile (can be switched mid-thread without losing history).
+    harness: std::sync::RwLock<crate::harness::HarnessProfile>,
+    /// Optional provider client override for mid-thread provider switching.
+    client_override: std::sync::RwLock<Option<LlmClient>>,
 }
 
 impl Session {
@@ -200,7 +204,9 @@ impl Session {
             accepted: Mutex::new(VecDeque::new()),
             steer_queue_pending: AtomicBool::new(false),
             autonomy: Autonomy::new(),
+            harness: std::sync::RwLock::new(agent_state.harness()),
             agent_state,
+            client_override: std::sync::RwLock::new(None),
         };
         session.index_opened();
         for prompt in system_prompts {
@@ -272,7 +278,9 @@ impl Session {
             accepted: Mutex::new(VecDeque::new()),
             steer_queue_pending: AtomicBool::new(false),
             autonomy: Autonomy::new(),
+            harness: std::sync::RwLock::new(agent_state.harness()),
             agent_state,
+            client_override: std::sync::RwLock::new(None),
         };
         session.index_opened();
         session
@@ -1026,7 +1034,37 @@ impl Session {
         // AgentState may be shared by different sessions. Bind a clone here so
         // normal calls, compaction and middleware calls all use this session's
         // identity, while resumed sessions keep their original routing key.
-        self.agent_state.client().clone().with_session_id(&self.id)
+        let base = self
+            .client_override
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.agent_state.client().clone());
+        base.with_session_id(&self.id)
+    }
+
+    /// Active harness profile for this session.
+    pub fn harness(&self) -> crate::harness::HarnessProfile {
+        *self.harness.read().unwrap()
+    }
+
+    /// Switch harness profile mid-thread while preserving the conversation transcript.
+    pub fn switch_harness(&self, profile: crate::harness::HarnessProfile) {
+        *self.harness.write().unwrap() = profile;
+        let prompt = profile.system_prompt().to_owned();
+        let mut hist = self.history.lock().unwrap();
+        if let Some(first) = hist.first_mut() {
+            if first.role == "system" {
+                first.content = Some(prompt);
+                return;
+            }
+        }
+        hist.insert(0, Message::system(prompt));
+    }
+
+    /// Switch active LLM provider/client mid-thread while preserving the transcript.
+    pub fn switch_provider(&self, client: LlmClient) {
+        *self.client_override.write().unwrap() = Some(client);
     }
 
     pub(crate) fn cwd(&self) -> &Path {
@@ -1328,6 +1366,9 @@ impl Session {
     ) -> Result<Message, SessionError> {
         let agent_state = self.agent_state();
         let mut tool_specs = agent_state.tool_specs();
+        if let Some(allowed) = self.harness().allowed_tools() {
+            tool_specs.retain(|spec| allowed.contains(&spec.name()));
+        }
         let (mut messages, short_circuit, request_audit) = self
             .middleware_host()
             .reduce_model_request(
@@ -1338,6 +1379,11 @@ impl Session {
             .await;
         if let Some(audit) = request_audit {
             self.record_middleware(id, None, audit);
+        }
+        // Re-apply harness tool allow-list after middleware so no middleware
+        // can re-inject disallowed tools into a restricted harness profile.
+        if let Some(allowed) = self.harness().allowed_tools() {
+            tool_specs.retain(|spec| allowed.contains(&spec.name()));
         }
         let reply_msg = if let Some(reply) = short_circuit {
             // Middleware answered this call itself: the model is not asked,
@@ -1405,6 +1451,22 @@ impl Session {
         mut call: ToolCall,
         cancel: &CancellationToken,
     ) -> anyhow::Result<(String, Option<i32>)> {
+        // Normalize dotted/namespaced tool names emitted by some local/OSS parsers
+        // (e.g. `bash.bash`, `functions.bash`, `tools.read_file`) when the suffix
+        // matches an actually registered tool name.
+        {
+            let specs = self.agent_state().tool_specs();
+            if !specs.iter().any(|s| s.name() == call.function.name) {
+                if let Some(normalized) = normalize_tool_name(&call.function.name, &specs) {
+                    log::info!(
+                        "Normalized tool name `{}` -> `{normalized}`",
+                        call.function.name
+                    );
+                    call.function.name = normalized;
+                }
+            }
+        }
+        normalize_tool_args(&call.function.name, &mut call.function.arguments);
         let declared = self.declared_capabilities(&call);
         let (blocked_output, gate_audit) = self
             .middleware_host()
@@ -1528,6 +1590,49 @@ impl Session {
             self.retain_tool_images_within_budget(LIVE_TOOL_IMAGE_BUDGET);
         }
         Ok((output, exit_code))
+    }
+}
+
+fn normalize_tool_name(
+    raw: &str,
+    specs: &[crate::client::protocol::ToolSpec],
+) -> Option<String> {
+    let trimmed = raw.trim();
+    for sep in ['.', ':', '/'] {
+        if let Some((_, suffix)) = trimmed.rsplit_once(sep) {
+            let suffix = suffix.trim();
+            if !suffix.is_empty() && specs.iter().any(|s| s.name() == suffix) {
+                return Some(suffix.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn normalize_tool_args(tool_name: &str, arguments: &mut String) {
+    let (target_key, aliases): (&str, &[&str]) = match tool_name {
+        "read_file" | "write_file" | "read_image" => ("path", &["file_path", "filepath", "file"]),
+        "edit_file" => ("file_path", &["path", "filepath", "file"]),
+        "bash" => ("command", &["cmd"]),
+        _ => return,
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return;
+    };
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    if map.contains_key(target_key) {
+        return;
+    }
+    for alias in aliases {
+        if let Some(v) = map.remove(*alias) {
+            map.insert(target_key.to_owned(), v);
+            if let Ok(encoded) = serde_json::to_string(&value) {
+                *arguments = encoded;
+            }
+            return;
+        }
     }
 }
 
@@ -4719,5 +4824,49 @@ mod tests {
         assert_eq!(history[0].role, "system");
         assert_eq!(history[0].content.as_deref(), Some(DEFAULT_SYSTEM_PROMPT));
         assert_eq!(system_record_count(&cwd, id), 1);
+    }
+
+    #[test]
+    fn normalize_tool_args_remaps_aliases_without_touching_canonical_keys() {
+        let mut args = r#"{"file_path":"a.txt","content":"hi"}"#.to_owned();
+        normalize_tool_args("write_file", &mut args);
+        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v["path"], "a.txt");
+        assert!(v.get("file_path").is_none());
+
+        let mut args = r#"{"filepath":"b.txt"}"#.to_owned();
+        normalize_tool_args("read_file", &mut args);
+        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v["path"], "b.txt");
+        assert!(v.get("filepath").is_none());
+
+        let mut args = r#"{"file":"img.png"}"#.to_owned();
+        normalize_tool_args("read_image", &mut args);
+        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v["path"], "img.png");
+
+        let mut args = r#"{"path":"c.rs","old_string":"x","new_string":"y"}"#.to_owned();
+        normalize_tool_args("edit_file", &mut args);
+        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v["file_path"], "c.rs");
+        assert!(v.get("path").is_none());
+
+        let mut args = r#"{"cmd":"echo ok"}"#.to_owned();
+        normalize_tool_args("bash", &mut args);
+        let v: serde_json::Value = serde_json::from_str(&args).unwrap();
+        assert_eq!(v["command"], "echo ok");
+        assert!(v.get("cmd").is_none());
+
+        // Canonical key wins untouched.
+        let orig = r#"{"path":"keep.txt","file_path":"ignored.txt"}"#.to_owned();
+        let mut args = orig.clone();
+        normalize_tool_args("read_file", &mut args);
+        assert_eq!(args, orig);
+
+        // Unrelated tool is untouched.
+        let orig = r#"{"file_path":"x.txt"}"#.to_owned();
+        let mut args = orig.clone();
+        normalize_tool_args("other_tool", &mut args);
+        assert_eq!(args, orig);
     }
 }

@@ -300,6 +300,126 @@ fn random_state() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Generate a PKCE `(verifier, s256_challenge)` pair for OpenRouter browser OAuth.
+pub fn pkce_pair() -> (String, String) {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+
+    let bytes: [u8; 32] = rand::random();
+    let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let digest = Sha256::digest(verifier.as_bytes());
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+    (verifier, challenge)
+}
+
+/// Run OpenRouter's 1-click browser PKCE OAuth flow and return the issued API key.
+///
+/// Opens `https://openrouter.ai/auth?callback_url=...&code_challenge=...&code_challenge_method=S256`,
+/// captures `?code=...` on a loopback listener, and exchanges it at
+/// `POST https://openrouter.ai/api/v1/auth/keys`.
+pub async fn openrouter_pkce_login(console_url: &str, open_in_browser: bool) -> Result<String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("bind loopback for OpenRouter PKCE")?;
+    let port = listener.local_addr()?.port();
+    let callback_url = format!("http://127.0.0.1:{port}/callback");
+    let (verifier, challenge) = pkce_pair();
+    let auth_url = format!(
+        "{}/auth?callback_url={}&code_challenge={}&code_challenge_method=S256",
+        console_url.trim_end_matches('/'),
+        percent_encode(&callback_url),
+        percent_encode(&challenge),
+    );
+    eprintln!("Open this URL to authorize OpenRouter:\n\n  {auth_url}\n");
+    if open_in_browser {
+        open_browser(&auth_url);
+    }
+
+    let code = tokio::time::timeout(LOGIN_TIMEOUT, wait_for_pkce_code(listener))
+        .await
+        .context("OpenRouter PKCE login timed out after 5 minutes")??;
+
+    let exchange_url = format!("{}/api/v1/auth/keys", console_url.trim_end_matches('/'));
+    let resp = reqwest::Client::new()
+        .post(&exchange_url)
+        .json(&serde_json::json!({
+            "code": code,
+            "code_verifier": verifier,
+            "code_challenge_method": "S256",
+        }))
+        .send()
+        .await
+        .context("exchange OpenRouter PKCE code")?;
+    let status = resp.status();
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .context("decode OpenRouter PKCE key response")?;
+    if !status.is_success() {
+        anyhow::bail!("OpenRouter key exchange failed ({status}): {body}");
+    }
+    body.get("key")
+        .and_then(serde_json::Value::as_str)
+        .filter(|k| !k.trim().is_empty())
+        .map(str::to_owned)
+        .context("OpenRouter PKCE response missing `key`")
+}
+
+async fn wait_for_pkce_code(listener: TcpListener) -> Result<String> {
+    loop {
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .context("accept PKCE loopback connection")?;
+        let Some(req) = read_request(&mut stream).await else {
+            continue;
+        };
+        let Some((method, target)) = request_line(&req) else {
+            continue;
+        };
+        if method != "GET" || !target.starts_with("/callback") {
+            let body = "not found";
+            let _ = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            continue;
+        }
+        let code = target
+            .split_once('?')
+            .map(|(_, q)| q)
+            .and_then(|q| {
+                q.split('&').find_map(|kv| {
+                    let (k, v) = kv.split_once('=')?;
+                    if k == "code" && !v.is_empty() {
+                        Some(percent_encoding::percent_decode_str(v).decode_utf8_lossy().into_owned())
+                    } else {
+                        None
+                    }
+                })
+            });
+        if let Some(code) = code {
+            let body = "<html><body><h3>OpenRouter connected.</h3><p>You can close this tab and return to gamb.</p></body></html>";
+            let _ = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+            let _ = stream.shutdown().await;
+            return Ok(code);
+        }
+    }
+}
+
 fn hostname() -> String {
     std::process::Command::new("hostname")
         .output()

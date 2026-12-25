@@ -313,6 +313,42 @@ mod sim {
     }
 
     #[test]
+    #[ignore]
+    fn gatelog_durability_bench() {
+        use std::time::Instant;
+        for &turns in &[100usize, 1000, 6400] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = GateLog::open(dir.path()).unwrap();
+            let t0 = Instant::now();
+            for i in 0..turns {
+                let turn = json!({
+                    "i": i,
+                    "role": "assistant",
+                    "tool": "bash",
+                    "output": format!("line {i} {}", "x".repeat(256)),
+                });
+                log.commit_turn("bench", &turn, None).unwrap();
+            }
+            let write_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            drop(log);
+
+            let db_path = dir.path().join("gatelog.sqlite");
+            let db_bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+
+            let r0 = Instant::now();
+            let reopened = GateLog::open(dir.path()).unwrap();
+            let resumed = reopened.resume_tail("bench").unwrap();
+            let resume_ms = r0.elapsed().as_secs_f64() * 1000.0;
+            assert!(resumed.rows.len() <= KEYFRAME_EVERY as usize);
+            println!(
+                "turns={turns:>4} db_bytes={db_bytes:>7} write_total_ms={write_ms:>8.2} write_per_turn_ms={:>6.3} resume_ms={resume_ms:>6.2} resume_rows={}",
+                write_ms / turns as f64,
+                resumed.rows.len()
+            );
+        }
+    }
+
+    #[test]
     fn hundred_turn_keyframe_resume_reads_at_most_keyframe_every_rows() {
         let dir = tempfile::tempdir().unwrap();
         let log = GateLog::open(dir.path()).unwrap();

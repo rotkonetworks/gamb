@@ -222,6 +222,11 @@ impl MiddlewareHost {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_module_enabled(&self, id: &str) -> bool {
+        self.enabled && self.activation.get(id).copied().unwrap_or(true)
+    }
+
+    #[cfg(test)]
     fn registered_module_ids(&self) -> Vec<String> {
         if !self.enabled {
             return Vec::new();

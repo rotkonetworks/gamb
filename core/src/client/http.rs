@@ -29,6 +29,7 @@ pub enum WireApi {
     #[default]
     Responses,
     ChatCompletions,
+    AnthropicMessages,
 }
 
 /// Optional sampling, KV-cache, and template knobs for local OSS servers
@@ -186,6 +187,9 @@ impl Client {
         if self.wire_api == WireApi::ChatCompletions {
             return self.build_chat_completions_payload(messages, tools);
         }
+        if self.wire_api == WireApi::AnthropicMessages {
+            return self.build_anthropic_messages_payload(messages, tools);
+        }
         let input: Vec<Value> = messages
             .iter()
             .flat_map(Message::to_response_items)
@@ -281,6 +285,208 @@ impl Client {
         body
     }
 
+    /// Build an Anthropic `/v1/messages` streaming request payload.
+    fn build_anthropic_messages_payload(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Value {
+        let mut system_blocks: Vec<Value> = Vec::new();
+        let mut out_msgs: Vec<Value> = Vec::new();
+
+        for msg in messages {
+            match msg.role.as_str() {
+                "system" => {
+                    if let Some(text) = msg.content.as_deref() {
+                        if !text.trim().is_empty() {
+                            system_blocks.push(serde_json::json!({
+                                "type": "text",
+                                "text": text,
+                                "cache_control": { "type": "ephemeral" },
+                            }));
+                        }
+                    }
+                }
+                "tool" => {
+                    let block = serde_json::json!({
+                        "type": "tool_result",
+                        "tool_use_id": msg.tool_call_id.as_deref().unwrap_or_default(),
+                        "content": msg.content.as_deref().unwrap_or_default(),
+                    });
+                    // Coalesce consecutive tool results into one user message.
+                    if let Some(last) = out_msgs.last_mut() {
+                        if last.get("role").and_then(Value::as_str) == Some("user") {
+                            if let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut)
+                            {
+                                if arr
+                                    .iter()
+                                    .all(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                                {
+                                    arr.push(block);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    out_msgs.push(serde_json::json!({
+                        "role": "user",
+                        "content": [block],
+                    }));
+                }
+                "assistant" => {
+                    let mut blocks: Vec<Value> = Vec::new();
+                    if let Some(text) = msg.content.as_deref() {
+                        if !text.is_empty() {
+                            blocks.push(serde_json::json!({
+                                "type": "text",
+                                "text": text,
+                            }));
+                        }
+                    }
+                    if let Some(calls) = &msg.tool_calls {
+                        for call in calls {
+                            let repaired =
+                                super::message::repair_tool_call_arguments(&call.function.arguments)
+                                    .unwrap_or_else(|| "{}".to_owned());
+                            let input: Value = serde_json::from_str(&repaired)
+                                .unwrap_or_else(|_| serde_json::json!({}));
+                            blocks.push(serde_json::json!({
+                                "type": "tool_use",
+                                "id": call.id,
+                                "name": call.function.name,
+                                "input": input,
+                            }));
+                        }
+                    }
+                    if !blocks.is_empty() {
+                        out_msgs.push(serde_json::json!({
+                            "role": "assistant",
+                            "content": blocks,
+                        }));
+                    }
+                }
+                _ => {
+                    let mut blocks: Vec<Value> = Vec::new();
+                    if let Some(text) = msg.content.as_deref() {
+                        if !text.trim().is_empty() {
+                            blocks.push(serde_json::json!({
+                                "type": "text",
+                                "text": text,
+                            }));
+                        }
+                    }
+                    let data_urls = msg
+                        .attachments
+                        .iter()
+                        .map(|a| a.data_url.as_str())
+                        .chain(
+                            msg.tool_output_attachments
+                                .iter()
+                                .map(|a| a.data_url.as_str()),
+                        );
+                    for data_url in data_urls {
+                        if let Some((media_type, data)) = data_url
+                            .strip_prefix("data:")
+                            .and_then(|s| s.split_once(";base64,"))
+                        {
+                            blocks.push(serde_json::json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": data,
+                                }
+                            }));
+                        }
+                    }
+                    if !blocks.is_empty() {
+                        out_msgs.push(serde_json::json!({
+                            "role": "user",
+                            "content": blocks,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let budget_tokens = self
+            .reasoning_effort
+            .as_deref()
+            .and_then(|effort| match effort.to_ascii_lowercase().as_str() {
+                "low" => Some(1024u64),
+                "medium" => Some(4096u64),
+                "high" => Some(10240u64),
+                "xhigh" | "max" => Some(24576u64),
+                _ => None,
+            });
+        let base_max = self.options.max_tokens.unwrap_or(8192);
+        let max_tokens = match budget_tokens {
+            Some(b) if base_max <= b => b + 4096,
+            _ => base_max,
+        };
+
+        let mut body = serde_json::json!({
+            "model": self.model,
+            "messages": out_msgs,
+            "max_tokens": max_tokens,
+            "stream": true,
+        });
+        if !system_blocks.is_empty() {
+            body["system"] = Value::Array(system_blocks);
+        }
+        if let Some(budget) = budget_tokens {
+            body["thinking"] = serde_json::json!({
+                "type": "enabled",
+                "budget_tokens": budget,
+            });
+        }
+        let mut ant_tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                let raw = t.to_json_value();
+                let (name, desc, schema) = if let Some(func) = raw.get("function") {
+                    (
+                        func.get("name").cloned().unwrap_or(Value::Null),
+                        func.get("description").cloned().unwrap_or(Value::Null),
+                        func.get("parameters")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({"type": "object"})),
+                    )
+                } else {
+                    (
+                        raw.get("name").cloned().unwrap_or(Value::Null),
+                        raw.get("description").cloned().unwrap_or(Value::Null),
+                        raw.get("parameters")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({"type": "object"})),
+                    )
+                };
+                serde_json::json!({
+                    "name": name,
+                    "description": desc,
+                    "input_schema": schema,
+                })
+            })
+            .collect();
+        if let Some(last) = ant_tools.last_mut() {
+            last["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+        }
+        if !ant_tools.is_empty() {
+            body["tools"] = Value::Array(ant_tools);
+        }
+        if let Some(v) = self.options.temperature {
+            if budget_tokens.is_none() {
+                body["temperature"] = serde_json::json!(v);
+            }
+        }
+        if let Some(v) = self.options.top_p {
+            if budget_tokens.is_none() {
+                body["top_p"] = serde_json::json!(v);
+            }
+        }
+        body
+    }
+
     /// Build and issue a Stream-API request.
     pub fn stream<'a, H>(
         &'a self,
@@ -300,13 +506,21 @@ impl Client {
             let endpoint = match self.wire_api {
                 WireApi::Responses => format!("{}/responses", self.base_url),
                 WireApi::ChatCompletions => format!("{}/chat/completions", self.base_url),
+                WireApi::AnthropicMessages => format!("{}/messages", self.base_url),
             };
             let mut request = self
                 .http
                 .post(endpoint)
                 .header(USER_AGENT, &self.client_name)
                 .json(&body);
-            if !self.api_key.trim().is_empty() {
+            if self.wire_api == WireApi::AnthropicMessages {
+                if !self.api_key.trim().is_empty() {
+                    request = request.header("x-api-key", &self.api_key);
+                }
+                request = request
+                    .header("anthropic-version", "2023-06-01")
+                    .header("anthropic-beta", "prompt-caching-2024-07-31");
+            } else if !self.api_key.trim().is_empty() {
                 request = request.bearer_auth(&self.api_key);
             }
             if let Some(session_id) = &self.session_id {
@@ -828,5 +1042,51 @@ mod tests {
             LlmError::Api { code: Some(code), .. } if code == "insufficient_quota"
         ));
         assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn anthropic_messages_payload_maps_system_tools_and_thinking() {
+        let client = Client::new("https://api.anthropic.com/v1", "sk-ant-test", "claude-sonnet-4")
+            .with_wire_api(WireApi::AnthropicMessages)
+            .with_reasoning_effort("high");
+        let messages = vec![
+            Message::system("You are helpful."),
+            Message::user("List files."),
+            Message::default()
+                .with_role("assistant")
+                .with_content("Checking.")
+                .with_tool_calls(vec![super::super::protocol::ToolCall {
+                    id: "toolu_1".into(),
+                    kind: "function".into(),
+                    function: super::super::protocol::FunctionCall {
+                        name: "bash".into(),
+                        arguments: r#"{"command":"ls"}"#.into(),
+                    },
+                }]),
+            Message::tool_result("toolu_1", "a.rs\nb.rs"),
+        ];
+        let tools = vec![ToolSpec::function(
+            "bash".to_owned(),
+            "Run shell".to_owned(),
+            serde_json::json!({"type":"object","properties":{"command":{"type":"string","description":"command to run"}}}),
+        )
+        .unwrap()];
+        let payload = client.build_request_payload(&messages, &tools);
+        assert_eq!(payload["model"], "claude-sonnet-4");
+        assert_eq!(payload["stream"], true);
+        assert_eq!(payload["system"][0]["text"], "You are helpful.");
+        assert_eq!(payload["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(payload["thinking"]["type"], "enabled");
+        assert_eq!(payload["thinking"]["budget_tokens"], 10240);
+        assert!(payload["max_tokens"].as_u64().unwrap() > 10240);
+        assert_eq!(payload["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(payload["messages"][1]["content"][1]["type"], "tool_use");
+        assert_eq!(payload["messages"][1]["content"][1]["id"], "toolu_1");
+        assert_eq!(payload["messages"][1]["content"][1]["input"]["command"], "ls");
+        assert_eq!(payload["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(payload["messages"][2]["content"][0]["tool_use_id"], "toolu_1");
+        assert_eq!(payload["tools"][0]["name"], "bash");
+        assert!(payload["tools"][0].get("input_schema").is_some());
+        assert_eq!(payload["tools"][0]["cache_control"]["type"], "ephemeral");
     }
 }
