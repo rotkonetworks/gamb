@@ -1,0 +1,4 @@
+{"run":"heldout2","agent":"nanocode-codex","task":"awk-billing-reconcile","status":"PASS","reward":1,"exit_code":0,"wall_ms":12898,"requests":3,"prompt_tokens":11042,"cached_tokens":19456,"cache_hit_pct":63.8,"output_tokens":758}
+{"run":"heldout2","agent":"nanocode-codex","task":"c-makefile-flags-fix","status":"PASS","reward":1,"exit_code":0,"wall_ms":10070,"requests":3,"prompt_tokens":2574,"cached_tokens":27904,"cache_hit_pct":91.6,"output_tokens":692}
+{"run":"heldout2","agent":"nanocode-codex","task":"git-merge-conflict-resolve","status":"PASS","reward":1,"exit_code":0,"wall_ms":4960,"requests":3,"prompt_tokens":2574,"cached_tokens":27648,"cache_hit_pct":91.5,"output_tokens":317}
+{"run":"heldout2","agent":"nanocode-codex","task":"systemd-ini-validator","status":"PASS","reward":1,"exit_code":0,"wall_ms":7756,"requests":4,"prompt_tokens":3189,"cached_tokens":37888,"cache_hit_pct":92.2,"output_tokens":535}

@@ -1,0 +1,16 @@
+{"run":"r2","agent":"gamb","task":"broken-bash-pipeline","status":"PASS","reward":1,"exit_code":0,"wall_ms":18833,"requests":5,"prompt_tokens":6581,"cached_tokens":20224,"cache_hit_pct":75.4,"output_tokens":1348}
+{"run":"r2","agent":"gamb","task":"c-mem-bug","status":"PASS","reward":1,"exit_code":0,"wall_ms":8819,"requests":4,"prompt_tokens":1255,"cached_tokens":19200,"cache_hit_pct":93.9,"output_tokens":651}
+{"run":"r2","agent":"gamb","task":"count-words","status":"PASS","reward":1,"exit_code":0,"wall_ms":3871,"requests":3,"prompt_tokens":575,"cached_tokens":13312,"cache_hit_pct":95.9,"output_tokens":282}
+{"run":"r2","agent":"gamb","task":"csv-reconcile","status":"PASS","reward":1,"exit_code":0,"wall_ms":11550,"requests":5,"prompt_tokens":2533,"cached_tokens":23808,"cache_hit_pct":90.4,"output_tokens":1244}
+{"run":"r2","agent":"gamb","task":"early-stop-multistep","status":"PASS","reward":1,"exit_code":0,"wall_ms":6834,"requests":4,"prompt_tokens":1433,"cached_tokens":18432,"cache_hit_pct":92.8,"output_tokens":609}
+{"run":"r2","agent":"gamb","task":"extract-todos","status":"PASS","reward":1,"exit_code":0,"wall_ms":5936,"requests":4,"prompt_tokens":1150,"cached_tokens":17920,"cache_hit_pct":94.0,"output_tokens":374}
+{"run":"r2","agent":"gamb","task":"git-bisect-fix","status":"PASS","reward":1,"exit_code":0,"wall_ms":10035,"requests":7,"prompt_tokens":2807,"cached_tokens":37120,"cache_hit_pct":93.0,"output_tokens":682}
+{"run":"r2","agent":"gamb","task":"json-config-migrate","status":"PASS","reward":1,"exit_code":0,"wall_ms":12463,"requests":4,"prompt_tokens":2141,"cached_tokens":18944,"cache_hit_pct":89.8,"output_tokens":1122}
+{"run":"r2","agent":"gamb","task":"log-date-range","status":"PASS","reward":1,"exit_code":0,"wall_ms":11936,"requests":5,"prompt_tokens":2302,"cached_tokens":24576,"cache_hit_pct":91.4,"output_tokens":1000}
+{"run":"r2","agent":"gamb","task":"multi-file-refactor","status":"PASS","reward":1,"exit_code":0,"wall_ms":10911,"requests":5,"prompt_tokens":2903,"cached_tokens":27136,"cache_hit_pct":90.3,"output_tokens":780}
+{"run":"r2","agent":"gamb","task":"regex-log-redact","status":"PASS","reward":1,"exit_code":0,"wall_ms":10568,"requests":5,"prompt_tokens":2347,"cached_tokens":24320,"cache_hit_pct":91.2,"output_tokens":858}
+{"run":"r2","agent":"gamb","task":"rust-crate-fix","status":"PASS","reward":1,"exit_code":0,"wall_ms":10209,"requests":5,"prompt_tokens":3234,"cached_tokens":27136,"cache_hit_pct":89.4,"output_tokens":1009}
+{"run":"r2","agent":"gamb","task":"sqlite-repair-query","status":"PASS","reward":1,"exit_code":0,"wall_ms":5123,"requests":3,"prompt_tokens":1179,"cached_tokens":13312,"cache_hit_pct":91.9,"output_tokens":479}
+{"run":"r2","agent":"gamb","task":"tar-symlink-restore","status":"PASS","reward":1,"exit_code":0,"wall_ms":7499,"requests":4,"prompt_tokens":1867,"cached_tokens":18432,"cache_hit_pct":90.8,"output_tokens":734}
+{"run":"r2","agent":"gamb","task":"uppercase-message","status":"PASS","reward":1,"exit_code":0,"wall_ms":5837,"requests":3,"prompt_tokens":897,"cached_tokens":13312,"cache_hit_pct":93.7,"output_tokens":372}
+{"run":"r2","agent":"gamb","task":"write-greeting","status":"PASS","reward":1,"exit_code":0,"wall_ms":2977,"requests":3,"prompt_tokens":758,"cached_tokens":13056,"cache_hit_pct":94.5,"output_tokens":205}

@@ -33,3 +33,8 @@ target/
 .gamb/
 .sakana/
 .serena/
+
+# generated benchmark artifacts
+bench/tbench/tasks/
+bench/tbench/heldout/
+bench/tbench/results/*-traces/
