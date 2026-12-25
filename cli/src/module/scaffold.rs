@@ -277,7 +277,7 @@ fn render_rust_files(
         ("README.md", readme),
         (
             ".gitignore",
-            "/target\n/.sakana-plugin-build-*\n/src/bindings.rs\nCargo.lock\n".to_string(),
+            "/target\n/.gamb-plugin-build-*\n/.sakana-plugin-build-*\n/src/bindings.rs\nCargo.lock\n".to_string(),
         ),
     ]
 }

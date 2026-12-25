@@ -51,7 +51,7 @@ Sakana Code is an AI coding and knowledge agent available as a **macOS Desktop A
 
 The left sidebar organizes conversations into two areas:
 
-- **Projects (`⌘O` / `Ctrl+O` or `+` next to Projects):** Bound to a local directory on disk (such as a Git repository). The agent operates with that directory as its working directory, loads project-specific instructions (`AGENTS.md`) and skills (`<project>/.sakana/skills/` and `<project>/.agents/skills/`), and displays the workspace file tree on the right.
+- **Projects (`⌘O` / `Ctrl+O` or `+` next to Projects):** Bound to a local directory on disk (such as a Git repository). The agent operates with that directory as its working directory, loads project-specific instructions (`AGENTS.md`) and skills (`<project>/.gamb/skills/` and `<project>/.agents/skills/`), and displays the workspace file tree on the right.
 - **Chats (`⌘N` / `Ctrl+N`):** Standalone conversations that run in an isolated scratch workspace without requiring you to pick a project folder first.
 
 From any session row's context menu (`⋯`), you can **Rename** or **Delete** the session. In the conversation transcript, you can also **Branch** from an earlier message to explore an alternative approach without losing the original thread.
@@ -146,7 +146,7 @@ sakana resume "auth refactor" # Reopen a session by its /rename title or short s
 sakana resume --last --fork   # Continue in a copy of a session (by name, ID, or --last); the original is left as it is
 ```
 
-Sessions created in a project directory store their transcripts under that project (`<project>/.sakana/sessions/`) and can be resumed across CLI and Desktop runs.
+Sessions created in a project directory store their transcripts under that project (`<project>/.gamb/sessions/`) and can be resumed across CLI and Desktop runs.
 
 ### Slash Commands
 
@@ -249,8 +249,8 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 | --- | --- |
 | `-p, --prompt [PROMPT]` | Run one prompt headlessly and exit (reads stdin when `PROMPT` is omitted or `-`) |
 | `-C, --cwd <DIR>` (alias: `--cd`) | Set the working directory for the session |
-| `--model <NAME>` | Override the model for this run (overrides `SAKANA_MODEL`) |
-| `--effort <NAME>` | Override reasoning effort: `high` or `xhigh` (overrides `SAKANA_REASONING_EFFORT`) |
+| `--model <NAME>` | Override the model for this run (overrides `GAMB_MODEL`) |
+| `--effort <NAME>` | Override reasoning effort: `high` or `xhigh` (overrides `GAMB_REASONING_EFFORT`) |
 | `--permission-mode <MODE>` | Sandbox mode: `read-only`, `workspace-write`, or `full-access` |
 | `--yolo` | Shorthand for `--permission-mode full-access` (no sandbox) |
 | `--deny-network` | Block network access inside sandboxed shell commands (in `read-only` and `workspace-write`) |
@@ -265,32 +265,34 @@ All global flags can be used with interactive `sakana`, `sakana resume`, or head
 
 | Variable | Description |
 | --- | --- |
-| `SAKANA_API_KEY` | API key override for authenticating model requests |
-| `SAKANA_BASE_URL` | API base URL override (default: `https://api.sakana.ai/v1`) |
-| `SAKANA_MODEL` | Default model identifier |
-| `SAKANA_REASONING_EFFORT` | Default reasoning effort (`high`, `xhigh`) |
-| `SAKANA_HOME` | Base directory for config, sessions, and skills (default: `~/.sakana`) |
-| `SAKANA_THEME` | Force CLI theme palette (`dark` or `light`) |
-| `SAKANA_DISABLE_AUTOUPDATE` | Set to `1` to disable background CLI self-updates |
-| `SAKANA_NO_MODIFY_PATH` | Set to `1` to prevent `sakana install` from editing shell RC files |
+| `GAMB_API_KEY` | API key override for authenticating model requests |
+| `GAMB_BASE_URL` | API base URL override (default: `https://api.sakana.ai/v1`) |
+| `GAMB_MODEL` | Default model identifier |
+| `GAMB_REASONING_EFFORT` | Default reasoning effort (`high`, `xhigh`) |
+| `GAMB_HOME` | Base directory for config, sessions, and skills (default: `~/.gamb`) |
+| `GAMB_THEME` | Force CLI theme palette (`dark` or `light`) |
+| `GAMB_DISABLE_AUTOUPDATE` | Set to `1` to disable background CLI self-updates |
+| `GAMB_NO_MODIFY_PATH` | Set to `1` to prevent `gamb install` from editing shell RC files |
 
-#### Files & Directories (`$SAKANA_HOME`, default `~/.sakana`)
+Every `GAMB_*` variable above also honors its `SAKANA_*` legacy name as a fallback.
+
+#### Files & Directories (`$GAMB_HOME`, default `~/.gamb`)
 
 | Path | Purpose |
 | --- | --- |
-| `~/.sakana/config.toml` | User configuration (default model, `[runtime.client] web_search`, registered Wasm tool manifests) |
-| `~/.sakana/credentials.json` | Fallback credential file on Linux and unsigned source builds (`0600` permissions; signed macOS builds use macOS Keychain `sakanacode`) |
-| `<project>/.sakana/sessions/<id>.jsonl` | Conversation transcripts and event trajectories |
-| `~/.sakana/skills/<name>/SKILL.md` | User-level skills loaded across all workspaces |
+| `~/.gamb/config.toml` | User configuration (default model, `[runtime.client] web_search`, registered Wasm tool manifests) |
+| `~/.gamb/credentials.json` | Fallback credential file on Linux and unsigned source builds (`0600` permissions; signed macOS builds use macOS Keychain `sakanacode`) |
+| `<project>/.gamb/sessions/<id>.jsonl` | Conversation transcripts and event trajectories |
+| `~/.gamb/skills/<name>/SKILL.md` | User-level skills loaded across all workspaces |
 | `~/.agents/skills/<name>/SKILL.md` | User-level skills shared with other agents |
-| `<project>/.sakana/skills/<name>/SKILL.md` | Project-level skills (override user skills of the same name) |
+| `<project>/.gamb/skills/<name>/SKILL.md` | Project-level skills (override user skills of the same name) |
 | `<project>/.agents/skills/<name>/SKILL.md` | Project-level skills shared through the repository |
 | `<project>/AGENTS.md` | Project instructions automatically loaded into the agent's context |
-| `~/.sakana/custom.css` | Optional custom CSS overrides for the Desktop GUI |
-| `~/.sakana/application-log.txt` | Application and runtime diagnostic logs |
-| `~/.sakana/cli-log.txt` | CLI diagnostic log (log records and panic backtraces) |
+| `~/.gamb/custom.css` | Optional custom CSS overrides for the Desktop GUI |
+| `~/.gamb/application-log.txt` | Application and runtime diagnostic logs |
+| `~/.gamb/cli-log.txt` | CLI diagnostic log (log records and panic backtraces) |
 
-For skills with the same name, project skills take priority over user skills; within each scope, `.agents/skills` takes priority over `.sakana/skills`.
+For skills with the same name, project skills take priority over user skills; within each scope, `.agents/skills` takes priority over `.gamb/skills`.
 
 ---
 
@@ -306,10 +308,10 @@ For settings available from more than one source, explicit CLI flags take preced
 
 | Scope | Location | Purpose & Behavior |
 | --- | --- | --- |
-| **Global / User** | `~/.sakana/config.toml`<br>(or `$SAKANA_HOME/config.toml`) | Shared across all workspaces. Common settings include `[runtime.client]`, `[runtime.context]`, `[runtime.tool_activation]`, `[runtime.tool_services]`, and `[runtime.component_parameters]`. |
-| **Project / Workspace** | `<workspace>/.sakana/config.toml` | Can be committed to version control. Controls `[runtime.middleware_activation]` for that workspace. Individual middleware modules are enabled unless explicitly disabled or the master switch is off. |
+| **Global / User** | `~/.gamb/config.toml`<br>(or `$GAMB_HOME/config.toml`) | Shared across all workspaces. Common settings include `[runtime.client]`, `[runtime.context]`, `[runtime.tool_activation]`, `[runtime.tool_services]`, and `[runtime.component_parameters]`. |
+| **Project / Workspace** | `<workspace>/.gamb/config.toml` | Can be committed to version control. Controls `[runtime.middleware_activation]` for that workspace. Individual middleware modules are enabled unless explicitly disabled or the master switch is off. |
 
-> **Security Note:** Do not put API keys or credentials in `config.toml`. Authentication tokens are stored securely in the macOS Keychain (`sakanacode`) or in `~/.sakana/credentials.json` with restricted `0600` permissions.
+> **Security Note:** Do not put API keys or credentials in `config.toml`. Authentication tokens are stored securely in the macOS Keychain (`sakanacode`) or in `~/.gamb/credentials.json` with restricted `0600` permissions.
 
 ### Supported Keys & Sections
 
@@ -327,10 +329,10 @@ All configuration sections are organized under `[runtime.<section>]` tables. Sav
 
 ### Example Configurations
 
-#### Global Configuration (`~/.sakana/config.toml`)
+#### Global Configuration (`~/.gamb/config.toml`)
 
 ```toml
-# ~/.sakana/config.toml — Global User Configuration
+# ~/.gamb/config.toml — Global User Configuration
 
 [runtime.client]
 # Enable or disable server-side web search by default in the CLI
@@ -351,10 +353,10 @@ auto_compact_tokens = 272000
 max_bytes = 40000
 ```
 
-#### Project-Level Configuration (`<workspace>/.sakana/config.toml`)
+#### Project-Level Configuration (`<workspace>/.gamb/config.toml`)
 
 ```toml
-# .sakana/config.toml — Project Configuration (committed to git)
+# .gamb/config.toml — Project Configuration (committed to git)
 
 [runtime.middleware_activation]
 # Master switch for middleware in this workspace

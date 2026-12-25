@@ -644,8 +644,8 @@ fn is_ignored_directory(name: &OsStr) -> bool {
     name.to_str().is_some_and(|name| {
         matches!(
             name,
-            ".git" | ".sakana" | "dist" | "node_modules" | "target"
-        ) || name.starts_with(".sakana-plugin-build-")
+            ".git" | ".gamb" | ".sakana" | "dist" | "node_modules" | "target"
+        ) || name.starts_with(".gamb-plugin-build-") || name.starts_with(".sakana-plugin-build-")
     })
 }
 
@@ -691,7 +691,7 @@ impl BuildTempDir {
     fn new_in(parent: &Path) -> Result<Self> {
         loop {
             let id = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!(".sakana-plugin-build-{}-{id}", std::process::id()));
+            let path = parent.join(format!(".gamb-plugin-build-{}-{id}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,

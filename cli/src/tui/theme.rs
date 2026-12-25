@@ -76,7 +76,7 @@ const PLAIN: Palette = Palette {
 static PALETTE: OnceLock<&'static Palette> = OnceLock::new();
 
 /// Choose the palette for this run: none under `NO_COLOR`, else
-/// `SAKANA_THEME` (`dark` / `light`) when set, else the terminal's own
+/// `GAMB_THEME` (`dark` / `light`) when set, else the terminal's own
 /// background, else dark.
 ///
 /// Call before anything reads the tty: the terminal's reply to the query
@@ -85,9 +85,10 @@ pub fn init() {
     let palette = if no_color() {
         &PLAIN
     } else {
-        match std::env::var("SAKANA_THEME").as_deref() {
-            Ok("dark") => &DARK,
-            Ok("light") => &LIGHT,
+        use sakanacode_core::constants::envkey::{var_fallback, LEGACY_THEME, THEME};
+        match var_fallback(THEME, LEGACY_THEME).as_deref() {
+            Some("dark") => &DARK,
+            Some("light") => &LIGHT,
             _ => detect(),
         }
     };

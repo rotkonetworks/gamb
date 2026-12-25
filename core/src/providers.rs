@@ -1,5 +1,6 @@
-//! The model provider: the first entry of `~/.sakana/providers.json`, or the
-//! bundled default when that file is missing.
+//! The model provider: the first entry of `~/.gamb/providers.json` (the
+//! pre-rebrand `~/.sakana/` file still counts), or the bundled default when
+//! neither exists.
 //!
 //! The app never writes that file, so a change to the bundled default still
 //! reaches everyone who didn't make one.
@@ -180,16 +181,11 @@ impl Provider {
 
     /// Resolve this provider's URL, honoring the environment variable when set.
     pub fn resolved_base_url(&self) -> String {
-        self.env_keys.base_url.as_ref().map_or_else(
-            || self.base_url.clone(),
-            |key| {
-                std::env::var(key)
-                    .ok()
-                    .map(|url| url.trim().to_owned())
-                    .filter(|url| !url.is_empty())
-                    .unwrap_or_else(|| self.base_url.clone())
-            },
-        )
+        self.env_keys
+            .base_url
+            .as_ref()
+            .and_then(|key| env_var(key))
+            .unwrap_or_else(|| self.base_url.clone())
     }
 
     /// Whether the resolved endpoint targets loopback (`127.0.0.1`, `localhost`, `[::1]`).
@@ -318,20 +314,16 @@ impl Provider {
 
     /// Return the Sakana AI console URL when this provider uses Sakana AI login.
     ///
-    /// This URL can be overridden by the environmental variable `SAKANA_CONSOLE_URL`.
+    /// This URL can be overridden by the environmental variable
+    /// `GAMB_CONSOLE_URL` (or the legacy `SAKANA_CONSOLE_URL`).
     pub fn sakana_console_url(&self) -> Option<Cow<'_, str>> {
         if let Login::Sakana { console_url } = &self.login {
-            self.env_keys.sakana_console_url.as_ref().map_or(
-                Some(Cow::Borrowed(console_url.as_str())),
-                |key| {
-                    Some(
-                        std::env::var(key)
-                            .ok()
-                            .map(|url| url.trim().to_owned())
-                            .filter(|url| !url.is_empty())
-                            .map_or_else(|| Cow::Borrowed(console_url.as_str()), Cow::Owned),
-                    )
-                },
+            Some(
+                self.env_keys
+                    .sakana_console_url
+                    .as_ref()
+                    .and_then(|key| env_var(key))
+                    .map_or_else(|| Cow::Borrowed(console_url.as_str()), Cow::Owned),
             )
         } else {
             None
@@ -340,12 +332,7 @@ impl Provider {
 
     /// Return API key from the environment variable, if configured.
     pub fn api_key_from_env(&self) -> Option<String> {
-        self.env_keys
-            .api_key
-            .as_ref()
-            .and_then(|k| std::env::var(k).ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+        self.env_keys.api_key.as_ref().and_then(|k| env_var(k))
     }
 
     /// Return the user's quota, as reported by this provider.
@@ -381,6 +368,8 @@ pub struct RoleRoute {
     pub model: String,
     #[serde(default)]
     pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 /// Client-side per-role model router (zero server-side router dependency).
@@ -444,16 +433,48 @@ pub(crate) fn api_key_envs() -> &'static [String] {
     &NAMES
 }
 
-/// The API-key variables named in `text`; none when it does not parse.
+/// The API-key variables named in `text`, with the legacy `SAKANA_*` twin of
+/// every `GAMB_*` name included: the sandbox strips by variable name, so both
+/// spellings must be listed. None when the text does not parse.
 fn api_key_envs_in(text: &str) -> Vec<String> {
     serde_json::from_str::<ProvidersFile>(text)
         .map_or_else(|_| Vec::new(), |file| file.providers)
         .into_iter()
         .filter_map(|provider| provider.env_keys.api_key)
+        .flat_map(|key| {
+            let legacy = legacy_env_name(&key);
+            match legacy {
+                Some(legacy) => vec![key, legacy],
+                None => vec![key],
+            }
+        })
         .collect()
 }
 
-/// Errors if `~/.sakana/providers.json` exists but can't be used. Clients stop
+/// Read the trimmed, non-empty value of a configured env key; a `GAMB_*` name
+/// also falls back to its `SAKANA_*` twin (and vice versa).
+fn env_var(key: &str) -> Option<String> {
+    let value = std::env::var(key).ok().map(|v| v.trim().to_owned());
+    let found = value.filter(|v| !v.is_empty());
+    if found.is_some() {
+        return found;
+    }
+    legacy_env_name(key)
+        .and_then(|legacy| std::env::var(legacy).ok().map(|v| v.trim().to_owned()))
+        .filter(|v| !v.is_empty())
+}
+
+/// The pre-rebrand twin of a rebrand-prefixed env name, or `None` when the
+/// name is neither `GAMB_*` nor `SAKANA_*`.
+fn legacy_env_name(name: &str) -> Option<String> {
+    name.strip_prefix("GAMB_").map_or_else(
+        || name.strip_prefix("SAKANA_").map(|rest| format!("GAMB_{rest}")),
+        |rest| Some(format!("SAKANA_{rest}")),
+    )
+}
+
+/// Errors if `~/.gamb/providers.json` (or the pre-rebrand `~/.sakana/` copy)
+/// exists but can't be used. Clients stop
 /// on this at startup: falling back to the bundled provider would send the
 /// user's key to the wrong endpoint.
 pub fn check() -> anyhow::Result<()> {
@@ -517,7 +538,10 @@ mod tests {
             {"id": "c", "base_url": "https://c.invalid", "reasoning_efforts": []}
         ]}"#;
         assert_eq!(api_key_envs_in(listed), ["A_API_KEY", "B_API_KEY"]);
-        assert_eq!(api_key_envs_in(BUNDLED_FILE), ["SAKANA_API_KEY"]);
+        assert_eq!(
+            api_key_envs_in(BUNDLED_FILE),
+            ["GAMB_API_KEY", "SAKANA_API_KEY"]
+        );
         assert!(api_key_envs_in("{ not json").is_empty());
     }
 
@@ -855,11 +879,13 @@ mod tests {
             base_url: "http://127.0.0.1:8080/v1".into(),
             model: "qwen3-coder-30b".into(),
             api_key_env: None,
+            reasoning_effort: None,
         };
         let worker = RoleRoute {
             base_url: "http://127.0.0.1:8081/v1".into(),
             model: "qwen3-7b".into(),
             api_key_env: None,
+            reasoning_effort: Some("low".into()),
         };
         let router = RoleRouter {
             main: Some(main.clone()),

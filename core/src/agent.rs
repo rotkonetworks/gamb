@@ -252,9 +252,17 @@ impl AgentState {
             "sub-agent name must contain only ASCII letters, digits, or underscores"
         );
 
+        let mut sub_client = self.client.clone();
+        if let Some(effort) = crate::project_config::RolesConfig::load_global()
+            .resolve(crate::providers::ModelRole::Worker)
+            .and_then(|r| r.reasoning_effort.as_deref())
+        {
+            sub_client = sub_client.with_reasoning_effort(effort);
+        }
+
         Ok(Self {
             agent_id: generate_random_agent_id(basename),
-            client: self.client.clone(),
+            client: sub_client,
             system_prompts: Arc::clone(&self.system_prompts),
             tool_activation: self.tool_activation.clone(),
             tool_services: self.tool_services.clone(),

@@ -20,10 +20,10 @@ use sha2::{Digest, Sha256};
 use super::OpenSessionError;
 use crate::constants::agent::GLOBS_REPO_SPECIFIC_PROMPTS;
 use crate::constants::path::TRUSTED_REPOS_FILE;
-use crate::project_config::global_config_dir;
+use crate::project_config::{global_config_dir, global_config_dir_for_write};
 
 static USER_TRUSTED_REPOS: LazyLock<RwLock<BTreeSet<String>>> = LazyLock::new(|| {
-    RwLock::new(trust_file_path().map_or_else(BTreeSet::new, |path| load_trusted(&path)))
+    RwLock::new(load_trusted_all())
 });
 
 /// Fail unless the repository-specific prompts under `cwd` are trusted.
@@ -60,10 +60,10 @@ fn ensure_trusted_with(
 /// If the user-level configuration directory is unavailable or the file cannot
 /// be written.
 pub fn trust_signature(signature: &str) -> io::Result<()> {
-    let path = trust_file_path().ok_or_else(|| {
+    let path = trust_file_path_for_write().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "no user-level configuration directory (set $SAKANA_HOME)",
+            "no user-level configuration directory (set $GAMB_HOME)",
         )
     })?;
     let mut trusted = USER_TRUSTED_REPOS
@@ -141,6 +141,39 @@ fn repo_prompt_paths(cwd: &Path) -> BTreeSet<PathBuf> {
 
 fn trust_file_path() -> Option<PathBuf> {
     Some(global_config_dir()?.join(TRUSTED_REPOS_FILE))
+}
+
+/// The trust file for writing: always under `$GAMB_HOME`/`~/.gamb`.
+fn trust_file_path_for_write() -> Option<PathBuf> {
+    Some(global_config_dir_for_write()?.join(TRUSTED_REPOS_FILE))
+}
+
+/// Every trust file that may hold approvals: `.gamb` first, then the
+/// pre-rebrand `.sakana` when it still exists at a different location.
+fn trust_file_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(path) = trust_file_path() {
+        paths.push(path);
+    }
+    if let Some(home) = std::env::home_dir() {
+        let legacy = home
+            .join(crate::constants::path::LEGACY_SAKANA_DIR)
+            .join(TRUSTED_REPOS_FILE);
+        if legacy.exists() && !paths.contains(&legacy) {
+            paths.push(legacy);
+        }
+    }
+    paths
+}
+
+/// The union of every trust file's approvals, so a signature trusted under
+/// either name is honored.
+fn load_trusted_all() -> BTreeSet<String> {
+    let mut trusted = BTreeSet::new();
+    for path in trust_file_paths() {
+        trusted.extend(load_trusted(&path));
+    }
+    trusted
 }
 
 fn load_trusted(path: &Path) -> BTreeSet<String> {

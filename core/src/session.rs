@@ -28,8 +28,11 @@ use crate::client::message::Message;
 use crate::client::protocol::{ToolCall, Usage};
 use crate::client::{LlmClient, LlmError, LlmStreamHandler};
 use crate::constants::agent::{DEFAULT_AUTO_CONTINUATION_LIMIT, TASK_STOP_GRACE};
-use crate::constants::envkey::AUTO_COMPACT_TOKEN_LIMIT as AUTO_COMPACT_TOKEN_LIMIT_ENV;
-use crate::constants::envkey::AUTO_CONTINUATION_LIMIT as AUTO_CONTINUATION_LIMIT_ENV;
+use crate::constants::envkey::{
+    AUTO_COMPACT_TOKEN_LIMIT as AUTO_COMPACT_TOKEN_LIMIT_ENV,
+    AUTO_CONTINUATION_LIMIT as AUTO_CONTINUATION_LIMIT_ENV, LEGACY_AUTO_COMPACT_TOKEN_LIMIT,
+    LEGACY_AUTO_CONTINUATION_LIMIT, var_fallback,
+};
 use crate::constants::session_store::LIVE_TOOL_IMAGE_BUDGET;
 use crate::constants::tool::FAILURE_EXIT_CODE;
 use crate::error::{Coded, CodedError};
@@ -1702,11 +1705,11 @@ impl Drop for TurnEndGuard {
     }
 }
 
-/// The user's auto-compaction override: the `SAKANA_AUTO_COMPACT_TOKEN_LIMIT`
-/// env var, then `auto_compact_tokens` in the user config's `[runtime.context]`.
+/// The user's auto-compaction override: the `GAMB_AUTO_COMPACT_TOKEN_LIMIT`
+/// env var (legacy `SAKANA_*` name still honored), then `auto_compact_tokens`
+/// in the user config's `[runtime.context]`.
 fn auto_compact_override() -> Option<u64> {
-    std::env::var(AUTO_COMPACT_TOKEN_LIMIT_ENV)
-        .ok()
+    var_fallback(AUTO_COMPACT_TOKEN_LIMIT_ENV, LEGACY_AUTO_COMPACT_TOKEN_LIMIT)
         .and_then(|s| s.parse().ok())
         .filter(|&n: &u64| n > 0)
         .or_else(|| {
@@ -1721,8 +1724,7 @@ fn auto_compact_override() -> Option<u64> {
 /// Resolve the consecutive auto-continuation ceiling from the environment,
 /// falling back to [`DEFAULT_AUTO_CONTINUATION_LIMIT`]. `0` disables it.
 fn auto_continuation_limit() -> u32 {
-    std::env::var(AUTO_CONTINUATION_LIMIT_ENV)
-        .ok()
+    var_fallback(AUTO_CONTINUATION_LIMIT_ENV, LEGACY_AUTO_CONTINUATION_LIMIT)
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_AUTO_CONTINUATION_LIMIT)
 }
@@ -3270,7 +3272,7 @@ mod tests {
             mime: "image/png".to_owned(),
             size: 8,
             sha256: "ab".repeat(32),
-            path: Some(".sakana/sessions/s.files/abababab-shot.png".to_owned()),
+            path: Some(".gamb/sessions/s.files/abababab-shot.png".to_owned()),
             data_url: String::new(),
         }
     }

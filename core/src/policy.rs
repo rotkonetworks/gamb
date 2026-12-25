@@ -1149,6 +1149,7 @@ mod tests {
             "/work/space/.git/config",
             "/work/space/.git/commondir",
             "/work/space/.cargo/config.toml",
+            "/work/space/.gamb/config.toml",
             "/work/space/.sakana/config.toml",
         ] {
             assert!(!p.check_write(Path::new(trap)), "{trap}");
@@ -1161,6 +1162,7 @@ mod tests {
             "/work/space/.git/hooks",
             "/work/space/.git/config",
             "/work/space/.git/commondir",
+            "/work/space/.gamb",
             "/work/space/.sakana",
         ] {
             assert!(protected.contains(&PathBuf::from(trap)), "{trap}");
@@ -1219,7 +1221,14 @@ mod tests {
         let p = ws();
         assert_eq!(p.hidden(home()), None);
         let secrets = p.secret_paths(home());
-        for secret in [".aws", ".cargo/credentials", ".sakana/credentials.json"] {
+        for secret in [
+            ".aws",
+            ".cargo/credentials",
+            ".gamb/credentials.json",
+            ".gamb/trusted_repos.json",
+            ".sakana/credentials.json",
+            ".sakana/trusted_repos.json",
+        ] {
             assert!(secrets.contains(&Path::new(HOME).join(secret)), "{secret}");
         }
     }

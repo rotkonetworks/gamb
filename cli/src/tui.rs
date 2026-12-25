@@ -54,7 +54,7 @@ fn middleware_notes(cwd: &std::path::Path) -> Vec<String> {
     match crate::module::middleware_health(cwd) {
         crate::module::MiddlewareHealth::Ok => Vec::new(),
         crate::module::MiddlewareHealth::ConfigError(e) => vec![format!(
-            "· .sakana/config.toml unreadable — middleware disabled ({e})"
+            "· .gamb/config.toml unreadable — middleware disabled ({e})"
         )],
         crate::module::MiddlewareHealth::Broken(modules) => vec![format!(
             "· user middleware failed to load — {}",

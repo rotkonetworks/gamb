@@ -946,8 +946,11 @@ impl DiscoveredWasmToolModule {
 /// Directories holding bundled or externally-installed tool modules, each a
 /// parent of per-module manifest directories.
 fn std_tool_dirs() -> Vec<PathBuf> {
-    std::env::var_os(ENV_STD_TOOLS_DIR)
-        .map_or_default(|value| std::env::split_paths(&value).collect())
+    crate::constants::envkey::var_os_fallback(
+        ENV_STD_TOOLS_DIR,
+        crate::constants::envkey::LEGACY_STD_TOOLS_DIR,
+    )
+    .map_or_default(|value| std::env::split_paths(&value).collect())
 }
 
 /// The optional copy-only tool installation directory:

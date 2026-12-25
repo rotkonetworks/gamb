@@ -38,9 +38,24 @@ use crate::tools::media::ToolOutputImage;
 use crate::tools::ToolCapability;
 use crate::wasm_runtime::{best_effort_name, WasmManifest};
 
-/// Get the per-session sidecar that holds the latest middleware states.
+/// Read a session's middleware state sidecar, preferring `.gamb` and
+/// falling back to the pre-rebrand `.sakana` copy.
 fn state_file_path(cwd: &Path, session_id: &str) -> PathBuf {
-    crate::transcript::sessions_dir(cwd).join(format!("{session_id}.middleware-state.json"))
+    let name = format!("{session_id}.middleware-state.json");
+    crate::transcript::sessions_dirs(cwd)
+        .iter()
+        .find(|dir| dir.join(&name).exists())
+        .map_or_else(
+            || crate::transcript::sessions_dir_for_write(cwd).join(&name),
+            |dir| dir.join(&name),
+        )
+}
+
+/// The write target for a session's middleware state sidecar: always the
+/// `.gamb` sessions directory, so a legacy copy is migrated on the next write.
+fn state_file_path_for_write(cwd: &Path, session_id: &str) -> PathBuf {
+    crate::transcript::sessions_dir_for_write(cwd)
+        .join(format!("{session_id}.middleware-state.json"))
 }
 
 /// Load a session's state snapshot, treating a missing or invalid file as empty.
@@ -165,6 +180,7 @@ impl MiddlewareHost {
     ) -> Self {
         let mut roots = vec![cwd.to_owned()];
         if let Some(home) = middleware_home_dir() {
+            roots.push(home.join(".gamb"));
             roots.push(home.join(".sakana"));
             roots.push(home.join(".agents"));
         }
@@ -227,9 +243,10 @@ impl MiddlewareHost {
             .clone()
     }
 
-    /// Get a state sidecar path for a resumable session.
+    /// Get a state sidecar path for a resumable session: reads prefer an
+    /// existing copy, but the write side of a lease always targets `.gamb`.
     fn state_file(&self, turn: &MiddlewareTurnContext<'_>) -> Option<PathBuf> {
-        (!turn.is_subagent).then(|| state_file_path(&self.cwd, turn.session_id))
+        (!turn.is_subagent).then(|| state_file_path_for_write(&self.cwd, turn.session_id))
     }
 
     /// Restore one session's latest middleware state snapshot.
@@ -957,14 +974,14 @@ mod tests {
     fn chat_activation_ignores_project_switches() {
         let cwd =
             std::env::temp_dir().join(format!("sakanacode-chat-middleware-{}", std::process::id()));
-        std::fs::create_dir_all(cwd.join(".sakana")).unwrap();
+        std::fs::create_dir_all(cwd.join(".gamb")).unwrap();
         std::fs::write(
-            cwd.join(".sakana/config.toml"),
+            cwd.join(".gamb/config.toml"),
             "[runtime.middleware_activation]\nenabled = false\n",
         )
         .unwrap();
 
-        let project_config = MiddlewareActivation::load(&cwd.join(".sakana/config.toml")).unwrap();
+        let project_config = MiddlewareActivation::load(&cwd.join(".gamb/config.toml")).unwrap();
         let project = MiddlewareHost::from_config(LlmClient::new_null(), &cwd, &project_config);
         let chat = MiddlewareHost::from_config(
             LlmClient::new_null(),

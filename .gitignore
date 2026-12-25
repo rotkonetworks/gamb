@@ -15,6 +15,7 @@ THIRD_PARTY_LICENSES.*
 
 # Rust build artifacts
 target/
+.gamb-plugin-build-*/
 .sakana-plugin-build-*/
 
 # Editor directories and files
@@ -29,5 +30,6 @@ target/
 *.sw?
 
 # agent session artifacts
+.gamb/
 .sakana/
 .serena/

@@ -105,8 +105,8 @@ gamb exec "generate release notes" --json -o RELEASE_NOTES.md
 | --- | --- |
 | `-p, --prompt [PROMPT]` | Run one prompt headlessly and exit (shorthand for `exec`) |
 | `-C, --cwd <DIR>` (alias: `--cd`) | Working directory for the session |
-| `--model <NAME>` | Override the model for this run (over `SAKANA_MODEL`) |
-| `--effort <NAME>` | Override reasoning effort (`high`, `xhigh`; over `SAKANA_REASONING_EFFORT`) |
+| `--model <NAME>` | Override the model for this run (over `GAMB_MODEL`) |
+| `--effort <NAME>` | Override reasoning effort (`high`, `xhigh`; over `GAMB_REASONING_EFFORT`) |
 | `--permission-mode <MODE>` | Sandbox mode: `read-only`, `workspace-write` (default), or `full-access` |
 | `--yolo` | Shorthand for `--permission-mode full-access` |
 | `--deny-network` | Block network access in sandboxed shell commands |
@@ -117,14 +117,14 @@ gamb exec "generate release notes" --json -o RELEASE_NOTES.md
 ## Auth & environment
 
 - Signed macOS release builds use the system Keychain (service `sakanacode`).
-  Linux builds and default source builds use `$SAKANA_HOME/credentials.json`
-  (owner-only, plain text; `SAKANA_HOME` defaults to `~/.sakana`).
-- Env: `SAKANA_API_KEY`, `SAKANA_MODEL`, and `SAKANA_REASONING_EFFORT` override the defaults.
+  Linux builds and default source builds use `$GAMB_HOME/credentials.json`
+  (owner-only, plain text; `GAMB_HOME` defaults to `~/.gamb`).
+- Env: `GAMB_API_KEY`, `GAMB_MODEL`, and `GAMB_REASONING_EFFORT` override the defaults.
 - Theme: the terminal UI asks the terminal for its background and paints a
-  dark or a light palette to match; `SAKANA_THEME=dark` or `light` forces one.
+  dark or a light palette to match; `GAMB_THEME=dark` or `light` forces one.
 - Web search: the provider's `web_search` tool is on by default. Switch it
   off for one run with `--no-web-search`, or persistently with
-  `[runtime.client] web_search = false` in `$SAKANA_HOME/config.toml`.
+  `[runtime.client] web_search = false` in `$GAMB_HOME/config.toml`.
   `doctor` reports the effective setting.
 - Configuration reference: see [Configuration Reference (`config.toml`)](../docs/USER_GUIDE.md#4-configuration-reference-configtoml) for supported keys, types, precedence, and working examples.
 - `doctor` exits non-zero when no key is configured, so it works as a
@@ -132,13 +132,13 @@ gamb exec "generate release notes" --json -o RELEASE_NOTES.md
 
 ## Updates
 
-Install Sakana Code CLI with our auto-installer:
+Install the gamb CLI with our auto-installer:
 
 ```bash
 curl -fsSL https://dl.code.sakana.ai/cli/install.sh | sh
 ```
 
-Each version lives in `$SAKANA_HOME/cli/versions/<version>`; `current` points
+Each version lives in `$GAMB_HOME/cli/versions/<version>`; `current` points
 at the one `~/.local/bin/gamb` runs. The terminal UI checks for a new
 release channel shortly after launch and every six hours, installs it in the 
 background, and shows
@@ -146,11 +146,11 @@ background, and shows
 keep their version; the next launch runs the new one.
 
 - `gamb update` installs the latest release now.
-- `SAKANA_DISABLE_AUTOUPDATE=1` stops the background install.
+- `GAMB_DISABLE_AUTOUPDATE=1` stops the background install.
 - `gamb install` adopts the running release binary and repairs the link.
   When `~/.local/bin` is not on your PATH, it adds one line to your shell's
   profile (`.zshrc`, bash's login profile on macOS or `.bashrc`, or fish's
-  `conf.d`); `SAKANA_NO_MODIFY_PATH=1` skips that.
+  `conf.d`); `GAMB_NO_MODIFY_PATH=1` skips that.
 - `doctor` reports the install line.
 - `gamb show-third-party-licenses` pages the dependency license texts the
   release binary embeds (in `less`); source builds do not carry the command.

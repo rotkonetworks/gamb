@@ -6,11 +6,15 @@ use std::path::PathBuf;
 /// when any build-time setting changes.
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(has_third_party_licenses)");
+    println!("cargo:rerun-if-env-changed=GAMB_CODE_BUILD_UPDATER_CHANNEL");
     println!("cargo:rerun-if-env-changed=SAKANA_CODE_BUILD_UPDATER_CHANNEL");
-    let channel =
-        env::var("SAKANA_CODE_BUILD_UPDATER_CHANNEL").unwrap_or_else(|_| "nightly".into());
+    let channel = env::var("GAMB_CODE_BUILD_UPDATER_CHANNEL")
+        .or_else(|_| env::var("SAKANA_CODE_BUILD_UPDATER_CHANNEL"))
+        .unwrap_or_else(|_| "nightly".into());
+    println!("cargo:rerun-if-env-changed=GAMB_CODE_BUILD_UPDATER_BASE_URL");
     println!("cargo:rerun-if-env-changed=SAKANA_CODE_BUILD_UPDATER_BASE_URL");
-    let base_url = env::var("SAKANA_CODE_BUILD_UPDATER_BASE_URL")
+    let base_url = env::var("GAMB_CODE_BUILD_UPDATER_BASE_URL")
+        .or_else(|_| env::var("SAKANA_CODE_BUILD_UPDATER_BASE_URL"))
         .ok()
         .filter(|url| !url.is_empty())
         .unwrap_or_else(|| "https://dl.code.sakana.ai/cli".into());
@@ -37,10 +41,12 @@ fn main() {
 /// Read the HTML that `third_party_licenses/generate_licenses.py` produced for
 /// this build, or `""` when the build did not name one (every ordinary build).
 fn third_party_licenses() -> String {
+    println!("cargo:rerun-if-env-changed=GAMB_CODE_BUILD_THIRD_PARTY_LICENSE_FILE");
     println!("cargo:rerun-if-env-changed=SAKANA_CODE_BUILD_THIRD_PARTY_LICENSE_FILE");
     // A blank value is a variable left empty, not a file to read.
-    let Some(path) =
-        env::var_os("SAKANA_CODE_BUILD_THIRD_PARTY_LICENSE_FILE").filter(|path| !path.is_empty())
+    let Some(path) = env::var_os("GAMB_CODE_BUILD_THIRD_PARTY_LICENSE_FILE")
+        .or_else(|| env::var_os("SAKANA_CODE_BUILD_THIRD_PARTY_LICENSE_FILE"))
+        .filter(|path| !path.is_empty())
     else {
         return String::new();
     };

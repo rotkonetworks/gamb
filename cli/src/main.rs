@@ -82,12 +82,18 @@ async fn run(args: Cli) -> Result<()> {
     let (model, effort, model_named) = resolve_model(
         [
             args.model.clone(),
-            std::env::var("SAKANA_MODEL").ok(),
+            sakanacode_core::constants::envkey::var_fallback(
+                sakanacode_core::constants::envkey::MODEL,
+                sakanacode_core::constants::envkey::LEGACY_MODEL,
+            ),
             saved.model,
         ],
         [
             args.effort.clone().filter(|e| !e.is_empty()),
-            std::env::var("SAKANA_REASONING_EFFORT").ok(),
+            sakanacode_core::constants::envkey::var_fallback(
+                sakanacode_core::constants::envkey::REASONING_EFFORT,
+                sakanacode_core::constants::envkey::LEGACY_REASONING_EFFORT,
+            ),
             saved.reasoning_effort.filter(|e| !e.trim().is_empty()),
         ],
         &model_catalog::model_ids(),
@@ -230,7 +236,7 @@ async fn run(args: Cli) -> Result<()> {
 /// logged and said once on stderr (`--json` keeps stderr silent).
 fn open_store(json: bool) -> Arc<SessionStore> {
     let store = SessionStore::default_path()
-        .ok_or_else(|| anyhow::anyhow!("no home folder for $SAKANA_HOME"))
+        .ok_or_else(|| anyhow::anyhow!("no home folder for $GAMB_HOME"))
         .and_then(|path| SessionStore::open(&path))
         .unwrap_or_else(|e| {
             log::warn!("session index unavailable: {e:#}");
@@ -283,7 +289,7 @@ fn resumable(session: sessions::SessionSummary) -> Result<String> {
     anyhow::ensure!(
         !session.transcript.damaged,
         "session {} has a damaged transcript: a line of \
-         .sakana/sessions/{}.jsonl will not parse, so resuming it would start \
+         .gamb/sessions/{}.jsonl will not parse, so resuming it would start \
          over with an empty context. Run `gamb resume` to pick another.",
         session.label(),
         session.transcript.id

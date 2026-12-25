@@ -46,9 +46,10 @@ After changing exported Rust types, run
 `cargo test --manifest-path core/Cargo.toml export_bindings`.
 After changing `protocol/`, run `./protocol/check-contracts.sh`.
 
-For CLI development, `SAKANA_API_KEY` skips `sakana login`, and `SAKANA_HOME`
-(default `~/.sakana`) isolates state; use a temp directory. `SAKANA_BASE_URL`,
-`SAKANA_MODEL`, and `SAKANA_REASONING_EFFORT` override defaults.
+For CLI development, `GAMB_API_KEY` skips `gamb login`, and `GAMB_HOME`
+(default `~/.gamb`) isolates state; use a temp directory. `GAMB_BASE_URL`,
+`GAMB_MODEL`, and `GAMB_REASONING_EFFORT` override defaults. The `SAKANA_*`
+legacy names are still accepted as fallbacks.
 
 # Guidelines
 
@@ -61,7 +62,7 @@ For CLI development, `SAKANA_API_KEY` skips `sakana login`, and `SAKANA_HOME`
 - Preserve v0 protocol compatibility; don't hand-edit generated files
   (`core/bindings/*.ts`, `sdk/go/protocol/generated.go`).
 - Add tests and run the relevant `cargo test`. Respect `core`'s Clippy lints.
-  Don't commit secrets, `.sakana/`, or build artifacts.
+  Don't commit secrets, `.gamb/` (or legacy `.sakana/`), or build artifacts.
 
 # Rust Style Guides
 

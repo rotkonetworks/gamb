@@ -233,9 +233,10 @@ impl LlmClient {
         }
     }
 
-    /// Build from env: SAKANA_BASE_URL (else the active provider's),
-    /// SAKANA_API_KEY, SAKANA_MODEL, and SAKANA_REASONING_EFFORT. Falls back
-    /// to the key saved by `sakana login`, or `"local"` for loopback endpoints.
+    /// Build from env: `GAMB_BASE_URL` / `GAMB_API_KEY` (with the legacy
+    /// `SAKANA_*` names still honored), `GAMB_MODEL`, and
+    /// `GAMB_REASONING_EFFORT`. Falls back to the key saved by `gamb login`,
+    /// or `"local"` for loopback endpoints.
     pub fn from_env() -> Result<Self, anyhow::Error> {
         let provider = crate::providers::active();
         let base_url = provider.resolved_base_url();
@@ -243,9 +244,17 @@ impl LlmClient {
             .api_key_from_env()
             .or_else(crate::credentials::load_api_key)
             .or_else(|| provider.is_loopback().then(|| "local".to_owned()))
-            .context("no API key: run `gamb login` or set SAKANA_API_KEY")?;
-        let model = std::env::var("SAKANA_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
-        let effort = std::env::var("SAKANA_REASONING_EFFORT").unwrap_or_default();
+            .context("no API key: run `gamb login` or set GAMB_API_KEY")?;
+        let model = crate::constants::envkey::var_fallback(
+            crate::constants::envkey::MODEL,
+            crate::constants::envkey::LEGACY_MODEL,
+        )
+        .unwrap_or_else(|| DEFAULT_MODEL.to_owned());
+        let effort = crate::constants::envkey::var_fallback(
+            crate::constants::envkey::REASONING_EFFORT,
+            crate::constants::envkey::LEGACY_REASONING_EFFORT,
+        )
+        .unwrap_or_default();
         Ok(Self::new_http(base_url, api_key, model)
             .with_wire_api(provider.wire_api())
             .with_reasoning_effort(&effort))

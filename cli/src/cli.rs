@@ -18,9 +18,9 @@
 //!   - `show-license`                → print the license texts to stdout.
 //!   - `show-third-party-licenses`   → page the license texts the build
 //!     embedded (release builds only).
-//!   - `--model <name>`              → model override (over SAKANA_MODEL).
+//!   - `--model <name>`              → model override (over GAMB_MODEL).
 //!   - `--effort <name>`             → reasoning effort override (over
-//!     SAKANA_REASONING_EFFORT).
+//!     GAMB_REASONING_EFFORT).
 //!   - `--no-web-search`             → drop the provider's web-search tool.
 //!   - `--engine <engine>`           → `builtin` or a wasm engine manifest.
 //!   - `-C` / `--cwd <dir>`          → workspace the commands report on.
@@ -41,19 +41,19 @@ use clap::{Parser, Subcommand, ValueEnum};
     after_help = "EXAMPLES:\n  gamb                       launch the terminal UI\n  gamb resume                pick a past session to reopen\n  gamb resume --last         reopen the most recent session\n  gamb resume \"flaky hunt\"    reopen a session by its /rename name\n  gamb resume --last --fork  continue in a copy of the last session\n  gamb exec \"fix the tests\"   run one prompt headlessly\n  echo \"prompt\" | gamb -p    pipe a prompt in\n  gamb exec … --json          machine-readable event stream\n  gamb --engine <manifest>   run on a wasm engine module\n  gamb module list            middleware modules + load status\n  gamb module check <path>    validate one module (middleware or engine)\n  gamb module new @me/guard --kind middleware --language rust --hooks model.before_call\n  gamb module build --all     rebuild configured plugin artifacts\n  gamb login                 sign in and store an API key\n  gamb doctor                check config + auth\n  gamb update                install the latest release"
 )]
 pub struct Cli {
-    /// Override the model for this run (over SAKANA_MODEL).
+    /// Override the model for this run (over GAMB_MODEL).
     #[arg(long, value_name = "NAME", global = true)]
     pub model: Option<String>,
 
     /// Override the reasoning effort for this run (over
-    /// SAKANA_REASONING_EFFORT): high or xhigh. Omit for the model's
+    /// GAMB_REASONING_EFFORT): high or xhigh. Omit for the model's
     /// first level (high).
     #[arg(long, value_name = "NAME", global = true)]
     pub effort: Option<String>,
 
     /// Drop the provider's web-search tool for this run. To make it the
     /// default, put `[runtime.client] web_search = false` in
-    /// `$SAKANA_HOME/config.toml`.
+    /// `$GAMB_HOME/config.toml`.
     #[arg(long, global = true)]
     pub no_web_search: bool,
 
@@ -166,11 +166,11 @@ pub enum Command {
     /// Validate the environment, auth, and workspace.
     Doctor,
     /// Install the latest release now. Release builds also update in the
-    /// background while the terminal UI runs (`SAKANA_DISABLE_AUTOUPDATE=1`
+    /// background while the terminal UI runs (`GAMB_DISABLE_AUTOUPDATE=1`
     /// turns that off); either way the new version runs from the next launch.
     Update,
     /// Adopt this release binary as the self-updating install under
-    /// `$SAKANA_HOME/cli` and link it as `~/.local/bin/gamb`. install.sh
+    /// `$GAMB_HOME/cli` and link it as `~/.local/bin/gamb`. install.sh
     /// runs it; run it again to repair the install.
     Install,
     /// Print the complete license texts and required notices for this build.
@@ -181,7 +181,7 @@ pub enum Command {
     /// Page the third-party license texts this binary embeds with `less`.
     ///
     /// Only builds that embed them — the release CLI, whose build reads
-    /// `SAKANA_CODE_BUILD_THIRD_PARTY_LICENSE_FILE` — carry this command at
+    /// `GAMB_CODE_BUILD_THIRD_PARTY_LICENSE_FILE` — carry this command at
     /// all; `cli/build.rs` decides.
     #[cfg(has_third_party_licenses)]
     ShowThirdPartyLicenses,

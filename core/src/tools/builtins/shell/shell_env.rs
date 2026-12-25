@@ -273,12 +273,15 @@ mod tests {
 
     #[test]
     fn apply_never_copies_a_provider_api_key() {
-        let env = ShellEnv::parse(b"PATH=/login/bin\0SAKANA_API_KEY=secret\0").unwrap();
-        let mut cmd = Command::new("sh");
+        for key in ["GAMB_API_KEY", "SAKANA_API_KEY"] {
+            let dump = format!("PATH=/login/bin\0{key}=secret\0").into_bytes();
+            let env = ShellEnv::parse(&dump).unwrap();
+            let mut cmd = Command::new("sh");
 
-        env.apply(&mut cmd);
+            env.apply(&mut cmd);
 
-        assert!(!explicit_env(&cmd).contains_key(OsStr::new("SAKANA_API_KEY")));
+            assert!(!explicit_env(&cmd).contains_key(OsStr::new(key)), "{key}");
+        }
     }
 
     #[test]

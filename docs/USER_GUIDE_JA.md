@@ -51,7 +51,7 @@ Sakana Code（サカナコード）は、**macOS デスクトップアプリ（G
 
 左側のサイドバーでは、会話を以下の 2 つの領域で管理します：
 
-- **プロジェクト（`⌘O` / `Ctrl+O` または「プロジェクト」右の `+` ボタン）：** ローカルディスク上のフォルダ（Git リポジトリなど）と紐付けられます。エージェントはそのディレクトリを作業ディレクトリ（CWD）として動作し、プロジェクト固有の指示書（`AGENTS.md`）やスキル（`<project>/.sakana/skills/` と `<project>/.agents/skills/`）を読み込み、右側にワークスペースのファイルツリーを表示します。
+- **プロジェクト（`⌘O` / `Ctrl+O` または「プロジェクト」右の `+` ボタン）：** ローカルディスク上のフォルダ（Git リポジトリなど）と紐付けられます。エージェントはそのディレクトリを作業ディレクトリ（CWD）として動作し、プロジェクト固有の指示書（`AGENTS.md`）やスキル（`<project>/.gamb/skills/` と `<project>/.agents/skills/`）を読み込み、右側にワークスペースのファイルツリーを表示します。
 - **チャット（`⌘N` / `Ctrl+N`）：** フォルダを指定せずに手軽に質問や会話を始められる独立したチャットです。
 
 各セッションのコンテキストメニュー（`⋯`）から、セッションの **名前を変更** または **削除** できます。また、会話タイムライン内の過去のメッセージにある **ブランチ** アクションを使うことで、元の会話を保持したまま別のアプローチを試すことができます。
@@ -146,7 +146,7 @@ sakana resume "auth refactor" # /rename で付けた名前や短縮セッショ�
 sakana resume --last --fork   # セッション（名前・ID・--last で指定）のコピーで続行。元のセッションはそのまま
 ```
 
-プロジェクトディレクトリ内で作成されたセッションの会話ログは、そのプロジェクト配下（`<project>/.sakana/sessions/`）に保存され、CLI とデスクトップアプリの間で相互に再開できます。
+プロジェクトディレクトリ内で作成されたセッションの会話ログは、そのプロジェクト配下（`<project>/.gamb/sessions/`）に保存され、CLI とデスクトップアプリの間で相互に再開できます。
 
 ### スラッシュコマンド
 
@@ -249,8 +249,8 @@ cat prompt.txt | sakana exec -
 | --- | --- |
 | `-p, --prompt [PROMPT]` | ヘッドレスで 1 プロンプトを実行して終了（省略時または `-` で標準入力から読み取り） |
 | `-C, --cwd <DIR>`（別名: `--cd`） | セッションの作業ディレクトリを指定 |
-| `--model <NAME>` | 使用するモデルを指定（環境変数 `SAKANA_MODEL` より優先） |
-| `--effort <NAME>` | 推論エフォートを指定: `high`, `xhigh`（環境変数 `SAKANA_REASONING_EFFORT` より優先） |
+| `--model <NAME>` | 使用するモデルを指定（環境変数 `GAMB_MODEL` より優先） |
+| `--effort <NAME>` | 推論エフォートを指定: `high`, `xhigh`（環境変数 `GAMB_REASONING_EFFORT` より優先） |
 | `--permission-mode <MODE>` | サンドボックスモード: `read-only`, `workspace-write`, `full-access` |
 | `--yolo` | `--permission-mode full-access` の短縮形（サンドボックス無効） |
 | `--deny-network` | サンドボックス内のシェルからのネットワークアクセスを遮断（`read-only` と `workspace-write` の両方） |
@@ -265,32 +265,34 @@ cat prompt.txt | sakana exec -
 
 | 環境変数 | 説明 |
 | --- | --- |
-| `SAKANA_API_KEY` | モデルリクエストの認証に使用する API キー |
-| `SAKANA_BASE_URL` | API ベース URL（デフォルト: `https://api.sakana.ai/v1`） |
-| `SAKANA_MODEL` | デフォルトで使用するモデル名 |
-| `SAKANA_REASONING_EFFORT` | デフォルトの推論エフォート（`high`, `xhigh`） |
-| `SAKANA_HOME` | 設定、セッション、スキルの基底ディレクトリ（デフォルト: `~/.sakana`） |
-| `SAKANA_THEME` | CLI の配色パレットを強制（`dark` または `light`） |
-| `SAKANA_DISABLE_AUTOUPDATE` | `1` に設定すると CLI のバックグラウンド自動アップデートを無効化 |
-| `SAKANA_NO_MODIFY_PATH` | `1` に設定すると `sakana install` によるシェル設定ファイルの変更を防止 |
+| `GAMB_API_KEY` | モデルリクエストの認証に使用する API キー |
+| `GAMB_BASE_URL` | API ベース URL（デフォルト: `https://api.sakana.ai/v1`） |
+| `GAMB_MODEL` | デフォルトで使用するモデル名 |
+| `GAMB_REASONING_EFFORT` | デフォルトの推論エフォート（`high`, `xhigh`） |
+| `GAMB_HOME` | 設定、セッション、スキルの基底ディレクトリ（デフォルト: `~/.gamb`） |
+| `GAMB_THEME` | CLI の配色パレットを強制（`dark` または `light`） |
+| `GAMB_DISABLE_AUTOUPDATE` | `1` に設定すると CLI のバックグラウンド自動アップデートを無効化 |
+| `GAMB_NO_MODIFY_PATH` | `1` に設定すると `gamb install` によるシェル設定ファイルの変更を防止 |
 
-#### ファイル・ディレクトリ構成（`$SAKANA_HOME`、デフォルト `~/.sakana`）
+上記の `GAMB_*` 環境変数はすべて、対応する `SAKANA_*` の旧名称もフォールバックとして受け付けます。
+
+#### ファイル・ディレクトリ構成（`$GAMB_HOME`、デフォルト `~/.gamb`）
 
 | パス | 用途 |
 | --- | --- |
-| `~/.sakana/config.toml` | ユーザー設定（デフォルトモデル、`[runtime.client] web_search`、Wasm ツール登録など） |
-| `~/.sakana/credentials.json` | Linux および未署名ビルドでの認証情報ファイル（`0600` 権限。署名済み macOS ビルドはキーチェーンを使用） |
-| `<project>/.sakana/sessions/<id>.jsonl` | 会話のログおよび実行イベント履歴 |
-| `~/.sakana/skills/<name>/SKILL.md` | 全ワークスペースで読み込まれるユーザー共通スキル |
+| `~/.gamb/config.toml` | ユーザー設定（デフォルトモデル、`[runtime.client] web_search`、Wasm ツール登録など） |
+| `~/.gamb/credentials.json` | Linux および未署名ビルドでの認証情報ファイル（`0600` 権限。署名済み macOS ビルドはキーチェーンを使用） |
+| `<project>/.gamb/sessions/<id>.jsonl` | 会話のログおよび実行イベント履歴 |
+| `~/.gamb/skills/<name>/SKILL.md` | 全ワークスペースで読み込まれるユーザー共通スキル |
 | `~/.agents/skills/<name>/SKILL.md` | 他のエージェントとも共有できるユーザー共通スキル |
-| `<project>/.sakana/skills/<name>/SKILL.md` | プロジェクト個別スキル（同名のユーザースキルより優先） |
+| `<project>/.gamb/skills/<name>/SKILL.md` | プロジェクト個別スキル（同名のユーザースキルより優先） |
 | `<project>/.agents/skills/<name>/SKILL.md` | リポジトリで共有できるプロジェクト個別スキル |
 | `<project>/AGENTS.md` | エージェントのコンテキストに自動読み込みされるプロジェクト指示書 |
-| `~/.sakana/custom.css` | デスクトップ GUI 用のカスタム CSS スタイルシート |
-| `~/.sakana/application-log.txt` | アプリケーションおよびランタイムの診断ログ |
-| `~/.sakana/cli-log.txt` | CLI の診断ログ（ログレコードとパニック時のバックトレース） |
+| `~/.gamb/custom.css` | デスクトップ GUI 用のカスタム CSS スタイルシート |
+| `~/.gamb/application-log.txt` | アプリケーションおよびランタイムの診断ログ |
+| `~/.gamb/cli-log.txt` | CLI の診断ログ（ログレコードとパニック時のバックトレース） |
 
-同名のスキルはプロジェクト側がユーザー側より優先されます。同じスコープ内では `.agents/skills` が `.sakana/skills` より優先されます。
+同名のスキルはプロジェクト側がユーザー側より優先されます。同じスコープ内では `.agents/skills` が `.gamb/skills` より優先されます。
 
 ---
 
@@ -306,10 +308,10 @@ Sakana Code は、ユーザー共通およびプロジェクト個別で、手�
 
 | スコープ | 配置パス | 用途と動作 |
 | --- | --- | --- |
-| **グローバル / ユーザ** | `~/.sakana/config.toml`<br>（または `$SAKANA_HOME/config.toml`） | すべてのワークスペース共通。主な設定は `[runtime.client]`、`[runtime.context]`、`[runtime.tool_activation]`、`[runtime.tool_services]`、`[runtime.component_parameters]` です。 |
-| **プロジェクト / ワークスペース** | `<workspace>/.sakana/config.toml` | リポジトリにコミットして共有できます。そのワークスペースの `[runtime.middleware_activation]` を制御します。全体設定が有効であれば、明示的に無効化していないミドルウェアは有効です。 |
+| **グローバル / ユーザ** | `~/.gamb/config.toml`<br>（または `$GAMB_HOME/config.toml`） | すべてのワークスペース共通。主な設定は `[runtime.client]`、`[runtime.context]`、`[runtime.tool_activation]`、`[runtime.tool_services]`、`[runtime.component_parameters]` です。 |
+| **プロジェクト / ワークスペース** | `<workspace>/.gamb/config.toml` | リポジトリにコミットして共有できます。そのワークスペースの `[runtime.middleware_activation]` を制御します。全体設定が有効であれば、明示的に無効化していないミドルウェアは有効です。 |
 
-> **セキュリティに関する注意：** API キーや秘密情報を `config.toml` に記述しないでください。認証情報は macOS キーチェーン（`sakanacode`）またはアクセス権限が制限された `~/.sakana/credentials.json`（`0600`）に安全に保存されます。
+> **セキュリティに関する注意：** API キーや秘密情報を `config.toml` に記述しないでください。認証情報は macOS キーチェーン（`sakanacode`）またはアクセス権限が制限された `~/.gamb/credentials.json`（`0600`）に安全に保存されます。
 
 ### 設定キー一覧
 
@@ -327,10 +329,10 @@ Sakana Code は、ユーザー共通およびプロジェクト個別で、手�
 
 ### 設定例
 
-#### グローバル設定例（`~/.sakana/config.toml`）
+#### グローバル設定例（`~/.gamb/config.toml`）
 
 ```toml
-# ~/.sakana/config.toml — ユーザー共通設定
+# ~/.gamb/config.toml — ユーザー共通設定
 
 [runtime.client]
 # CLI で Web 検索ツールを既定で有効化（または無効化）
@@ -351,10 +353,10 @@ auto_compact_tokens = 272000
 max_bytes = 40000
 ```
 
-#### プロジェクト個別設定例（`<workspace>/.sakana/config.toml`）
+#### プロジェクト個別設定例（`<workspace>/.gamb/config.toml`）
 
 ```toml
-# .sakana/config.toml — プロジェクト個別設定（Git コミット対象）
+# .gamb/config.toml — プロジェクト個別設定（Git コミット対象）
 
 [runtime.middleware_activation]
 # このリポジトリでミドルウェアを有効化

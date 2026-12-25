@@ -15,7 +15,7 @@ pub mod llm_api {
 
     /// Default model ID for the CLI client.
     ///
-    /// Used when `SAKANA_MODEL` is not set.
+    /// Used when `GAMB_MODEL` (or legacy `SAKANA_MODEL`) is not set.
     /// the GUI defaults to the first entry of the model list as a default.
     pub const DEFAULT_MODEL: &str = "fugu-max";
 
@@ -62,7 +62,7 @@ pub mod llm_api {
 
     /// Default number of retries after an initial request fails.
     ///
-    /// `SAKANA_MAX_RETRIES` overrides it.
+    /// `GAMB_MAX_RETRIES` (or legacy `SAKANA_MAX_RETRIES`) overrides it.
     pub const DEFAULT_MAX_RETRIES: usize = 10;
 
     /// Maximum delay between retries, before jitter is applied.
@@ -75,7 +75,7 @@ pub mod llm_api {
     pub const LOOPBACK_MAX_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
     /// `User-Agent` sent when the frontend sets no client name.
-    pub const DEFAULT_CLIENT_NAME: &str = "sakana-code";
+    pub const DEFAULT_CLIENT_NAME: &str = "gamb";
 }
 
 /// Defaults for agents, turns, and context compaction.
@@ -156,7 +156,8 @@ Be concise, structured, and focused on helping the next LLM seamlessly continue 
     /// Default limit on consecutive middleware-initiated turns without real
     /// user input.
     ///
-    /// Override it with `SAKANA_AUTO_CONTINUATION_LIMIT`; `0` removes the limit.
+    /// Override it with `GAMB_AUTO_CONTINUATION_LIMIT` (or legacy
+    /// `SAKANA_AUTO_CONTINUATION_LIMIT`); `0` removes the limit.
     pub const DEFAULT_AUTO_CONTINUATION_LIMIT: u32 = 50;
 
     /// Globs to the paths that determines repository-specific prompts.
@@ -166,17 +167,27 @@ Be concise, structured, and focused on helping the next LLM seamlessly continue 
         ".agents/skills/*/SKILL.md",
         ".claude/skills/*/SKILL.md",
         ".codex/skills/*/SKILL.md",
+        ".gamb/skills/*/SKILL.md",
         ".sakana/skills/*/SKILL.md",
     ];
 }
 
 /// Names of files and directories used for persistent state.
 pub(crate) mod path {
-    /// Directory under the workspace that holds Sakana Code's project-local
-    /// state.
-    pub const SAKANA_DIR: &str = ".sakana";
+    /// Directory under the workspace that holds gamb's project-local state.
+    pub const GAMB_DIR: &str = ".gamb";
 
-    /// Subdirectory of [`SAKANA_DIR`] holding `<id>.jsonl` transcripts.
+    /// Pre-rebrand directory under the workspace, still read for state
+    /// written before the rename. New writes go to [`GAMB_DIR`].
+    pub const LEGACY_SAKANA_DIR: &str = ".sakana";
+
+    /// Directory under the workspace that holds gamb's project-local state.
+    ///
+    /// Retained as an alias of [`GAMB_DIR`] for call sites written before the
+    /// rename; new code should prefer [`GAMB_DIR`].
+    pub const SAKANA_DIR: &str = GAMB_DIR;
+
+    /// Subdirectory of [`GAMB_DIR`] holding `<id>.jsonl` transcripts.
     pub const SESSIONS_SUBDIR: &str = "sessions";
 
     /// Extension of the `<id>.files` directory that holds a session's attachments.
@@ -184,8 +195,8 @@ pub(crate) mod path {
 
     /// File name of the SQLite session index.
     ///
-    /// This file lives in the global configuration directory (`$SAKANA_HOME`,
-    /// or `~/.sakana` by default), not in the workspace.
+    /// This file lives in the global configuration directory (`$GAMB_HOME`,
+    /// or `~/.gamb` by default), not in the workspace.
     pub const SESSION_STORE_DB_FILE: &str = "sessions.db";
 
     /// User-edited provider list in the global configuration directory; the
@@ -260,29 +271,116 @@ pub(crate) mod wasm_runtime {
     pub const HTTP_TIMEOUT: Duration = Duration::from_secs(600);
 }
 
-/// Names of environment variables read by Sakana Code.
+/// Names of environment variables read by gamb.
+///
+/// Every `GAMB_*` name has a legacy `SAKANA_*` counterpart, still honored as
+/// a fallback so pre-rebrand configuration keeps working. Prefer the
+/// `GAMB_*` name; read the pair through [`var_fallback`] / [`var_os_fallback`]
+/// rather than comparing names by hand.
 pub mod envkey {
+    use std::ffi::OsString;
+
     /// Environment variable listing extra standard-tool directories,
     /// separated like `PATH`.
     ///
     /// Used for externally built modules during development and tests.
     /// Shipped modules are compiled into the binary (`std_modules::TOOLS`).
-    pub const STD_TOOLS_DIR: &str = "SAKANA_STD_TOOLS_DIR";
+    pub const STD_TOOLS_DIR: &str = "GAMB_STD_TOOLS_DIR";
+
+    /// Legacy name of [`STD_TOOLS_DIR`], still honored as a fallback.
+    pub const LEGACY_STD_TOOLS_DIR: &str = "SAKANA_STD_TOOLS_DIR";
 
     /// Environment variable specifying the directory of helper binaries.
     ///
     /// Defaults to the directory of the running executable, where app bundles
     /// place their sidecars. Development builds and tests may override it.
-    pub const SIDECAR_DIR: &str = "SAKANA_SIDECAR_DIR";
+    pub const SIDECAR_DIR: &str = "GAMB_SIDECAR_DIR";
+
+    /// Legacy name of [`SIDECAR_DIR`], still honored as a fallback.
+    pub const LEGACY_SIDECAR_DIR: &str = "SAKANA_SIDECAR_DIR";
 
     /// Environment variable overriding the consecutive auto-continuation limit.
-    pub const AUTO_CONTINUATION_LIMIT: &str = "SAKANA_AUTO_CONTINUATION_LIMIT";
+    pub const AUTO_CONTINUATION_LIMIT: &str = "GAMB_AUTO_CONTINUATION_LIMIT";
+
+    /// Legacy name of [`AUTO_CONTINUATION_LIMIT`], still honored as a fallback.
+    pub const LEGACY_AUTO_CONTINUATION_LIMIT: &str = "SAKANA_AUTO_CONTINUATION_LIMIT";
 
     /// Environment variable overriding the auto-compaction token limit.
     ///
     /// The override may lower the model's limit but cannot raise it; zero and
     /// invalid values are ignored.
-    pub const AUTO_COMPACT_TOKEN_LIMIT: &str = "SAKANA_AUTO_COMPACT_TOKEN_LIMIT";
+    pub const AUTO_COMPACT_TOKEN_LIMIT: &str = "GAMB_AUTO_COMPACT_TOKEN_LIMIT";
+
+    /// Legacy name of [`AUTO_COMPACT_TOKEN_LIMIT`], still honored as a fallback.
+    pub const LEGACY_AUTO_COMPACT_TOKEN_LIMIT: &str = "SAKANA_AUTO_COMPACT_TOKEN_LIMIT";
+
+    /// The home directory of the user's gamb state (`config.toml`, sessions
+    /// index, credentials).
+    pub const HOME: &str = "GAMB_HOME";
+
+    /// Legacy name of [`HOME`], still honored as a fallback.
+    pub const LEGACY_HOME: &str = "SAKANA_HOME";
+
+    /// Environment variable overriding the default model.
+    pub const MODEL: &str = "GAMB_MODEL";
+
+    /// Legacy name of [`MODEL`], still honored as a fallback.
+    pub const LEGACY_MODEL: &str = "SAKANA_MODEL";
+
+    /// Environment variable overriding the reasoning effort.
+    pub const REASONING_EFFORT: &str = "GAMB_REASONING_EFFORT";
+
+    /// Legacy name of [`REASONING_EFFORT`], still honored as a fallback.
+    pub const LEGACY_REASONING_EFFORT: &str = "SAKANA_REASONING_EFFORT";
+
+    /// Environment variable overriding the default retry count.
+    pub const MAX_RETRIES: &str = "GAMB_MAX_RETRIES";
+
+    /// Legacy name of [`MAX_RETRIES`], still honored as a fallback.
+    pub const LEGACY_MAX_RETRIES: &str = "SAKANA_MAX_RETRIES";
+
+    /// Environment variable naming the program used to open browser URLs.
+    pub const BROWSER_CMD: &str = "GAMB_BROWSER_CMD";
+
+    /// Legacy name of [`BROWSER_CMD`], still honored as a fallback.
+    pub const LEGACY_BROWSER_CMD: &str = "SAKANA_BROWSER_CMD";
+
+    /// Presence flag: log the URL instead of opening a browser.
+    pub const NO_BROWSER: &str = "GAMB_NO_BROWSER";
+
+    /// Legacy name of [`NO_BROWSER`], still honored as a fallback.
+    pub const LEGACY_NO_BROWSER: &str = "SAKANA_NO_BROWSER";
+
+    /// Environment variable disabling middleware loading (`0`, `off`, or
+    /// `false`).
+    pub const MIDDLEWARE: &str = "GAMB_MIDDLEWARE";
+
+    /// Legacy name of [`MIDDLEWARE`], still honored as a fallback.
+    pub const LEGACY_MIDDLEWARE: &str = "SAKANA_MIDDLEWARE";
+
+    /// Environment variable selecting the terminal theme (`dark` / `light`).
+    pub const THEME: &str = "GAMB_THEME";
+
+    /// Legacy name of [`THEME`], still honored as a fallback.
+    pub const LEGACY_THEME: &str = "SAKANA_THEME";
+
+    /// Read `primary`, falling back to `legacy` when it is unset.
+    ///
+    /// The `GAMB_*`-first lookup used across the rebrand; callers that need
+    /// the raw value keep their own trimming and validation.
+    #[must_use]
+    pub fn var_fallback(primary: &str, legacy: &str) -> Option<String> {
+        std::env::var(primary).or_else(|_| std::env::var(legacy)).ok()
+    }
+
+    /// Read `primary`, falling back to `legacy` when it is unset.
+    ///
+    /// The `OsString` form of [`var_fallback`], for values (paths) that are
+    /// not guaranteed to be valid UTF-8.
+    #[must_use]
+    pub fn var_os_fallback(primary: &str, legacy: &str) -> Option<OsString> {
+        std::env::var_os(primary).or_else(|| std::env::var_os(legacy))
+    }
 }
 
 /// Login-shell variables copied to `bash` tool commands.
@@ -536,6 +634,8 @@ pub(crate) mod policy {
         ".config/gcloud",
         ".cargo/credentials",
         ".cargo/credentials.toml",
+        ".gamb/credentials.json",
+        ".gamb/trusted_repos.json",
         ".sakana/credentials.json",
         ".sakana/trusted_repos.json",
         "Library/Keychains",
@@ -566,11 +666,12 @@ pub(crate) mod policy {
         ".git/commondir",     // names the directory git takes hooks and config from
         ".cargo/config",      // extensionless Cargo config is preferred when present
         ".cargo/config.toml", // rustc-wrapper and runner hijacking
-        ".sakana",            // the agent's own config and module manifests
+        ".gamb",              // the agent's own config and module manifests
+        ".sakana",            // pre-rebrand state, still protected
         ".agents/skills",     // project skills are loaded as agent instructions
     ];
 
-    pub const UNMOVABLE_DIR_SUBPATHS: &[&str] = &[".git", ".cargo", ".sakana"];
+    pub const UNMOVABLE_DIR_SUBPATHS: &[&str] = &[".git", ".cargo", ".gamb", ".sakana"];
 
     /// Maximum number of symlink hops allowed while resolving a path.
     ///

@@ -6,9 +6,9 @@
       "base_url": "https://api.sakana.ai/v1",
       "reasoning_efforts": ["high", "xhigh"],
       "env_keys": {
-        "base_url": "SAKANA_BASE_URL",
-        "api_key": "SAKANA_API_KEY",
-        "sakana_console_url": "SAKANA_CONSOLE_URL"
+        "base_url": "GAMB_BASE_URL",
+        "api_key": "GAMB_API_KEY",
+        "sakana_console_url": "GAMB_CONSOLE_URL"
       },
       "model_override": {
         "fugu-max": {

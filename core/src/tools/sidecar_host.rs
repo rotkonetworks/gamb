@@ -93,7 +93,10 @@ pub(super) fn resolve_binary(name: &str) -> Result<PathBuf, String> {
     if !is_bare_file_name(name) {
         return Err(format!("sidecar binary must be a bare name, got {name:?}"));
     }
-    let dir = match std::env::var_os(ENV_SIDECAR_DIR) {
+    let dir = match crate::constants::envkey::var_os_fallback(
+        ENV_SIDECAR_DIR,
+        crate::constants::envkey::LEGACY_SIDECAR_DIR,
+    ) {
         Some(dir) => PathBuf::from(dir),
         None => std::env::current_exe()
             .ok()

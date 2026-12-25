@@ -1,7 +1,7 @@
 //! The workspace's prompt history — what `Up` walks back through and `Ctrl+R`
 //! searches.
 //!
-//! Per workspace, in `.sakana/history.jsonl` beside the transcripts, because
+//! Per workspace, in `.gamb/history.jsonl` beside the transcripts, because
 //! a prompt is about the project it was typed at. JSON Lines rather than
 //! plain text so a Shift+Enter prompt survives a round trip as ONE entry.
 //!
@@ -42,7 +42,10 @@ impl History {
     /// corrupt file reads as whatever could be recovered: history is a
     /// convenience, and no failure here is worth delaying a session over.
     pub fn load(cwd: &Path) -> Self {
-        let path = cwd.join(".sakana").join("history.jsonl");
+        // Reads prefer the `.gamb` file; a pre-rebrand `.sakana` one is
+        // still loaded when no new file exists yet.
+        let path = history_path(cwd);
+        let write_path = history_write_path(cwd);
         let all: Vec<String> = std::fs::read_to_string(&path)
             .unwrap_or_default()
             .lines()
@@ -51,11 +54,11 @@ impl History {
             .collect();
         if all.len() > TRIM_AT {
             // Best-effort: a failed trim only means trying again next launch.
-            let _ = rewrite(&path, &all[all.len() - MAX_ENTRIES..]);
+            let _ = rewrite(&write_path, &all[all.len() - MAX_ENTRIES..]);
         }
         let start = all.len().saturating_sub(MAX_ENTRIES);
         Self {
-            path,
+            path: write_path,
             entries: all[start..].to_vec(),
             at: None,
             draft: String::new(),
@@ -132,6 +135,23 @@ impl History {
     }
 }
 
+/// The path `load` reads: the `.gamb` file when it exists, else the
+/// pre-rebrand `.sakana` file when that exists, else the new path.
+fn history_path(cwd: &Path) -> PathBuf {
+    let new = history_write_path(cwd);
+    let legacy = cwd.join(".sakana").join("history.jsonl");
+    if new.exists() || !legacy.exists() {
+        new
+    } else {
+        legacy
+    }
+}
+
+/// The `.gamb` history file: every write goes here.
+fn history_write_path(cwd: &Path) -> PathBuf {
+    cwd.join(".gamb").join("history.jsonl")
+}
+
 fn append(path: &Path, entry: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -158,7 +178,7 @@ mod tests {
     use super::*;
 
     fn file(ws: &tempfile::TempDir) -> PathBuf {
-        ws.path().join(".sakana/history.jsonl")
+        ws.path().join(".gamb/history.jsonl")
     }
 
     #[test]
@@ -219,6 +239,22 @@ mod tests {
     }
 
     #[test]
+    fn pre_rebrand_history_is_read_but_written_to_gamb() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".sakana")).unwrap();
+        std::fs::write(
+            ws.path().join(".sakana/history.jsonl"),
+            "\"legacy prompt\"\n",
+        )
+        .unwrap();
+        let mut h = History::load(ws.path());
+        assert_eq!(h.entries(), ["legacy prompt"]);
+        h.remember("new prompt");
+        assert!(file(&ws).exists(), "writes go to .gamb");
+        assert_eq!(History::load(ws.path()).entries(), ["new prompt"]);
+    }
+
+    #[test]
     fn the_same_prompt_twice_is_one_entry() {
         let ws = tempfile::tempdir().unwrap();
         let mut h = History::load(ws.path());
@@ -232,8 +268,8 @@ mod tests {
     #[test]
     fn a_failed_write_is_reported_once() {
         let ws = tempfile::tempdir().unwrap();
-        // A FILE where the `.sakana` directory should be, so create_dir_all fails.
-        std::fs::write(ws.path().join(".sakana"), "").unwrap();
+        // A FILE where the `.gamb` directory should be, so create_dir_all fails.
+        std::fs::write(ws.path().join(".gamb"), "").unwrap();
         let mut h = History::load(ws.path());
         assert!(h.remember("one").is_some());
         assert!(h.remember("two").is_none());

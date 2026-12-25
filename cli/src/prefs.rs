@@ -1,4 +1,4 @@
-//! The persisted `/model` pick, in `$SAKANA_HOME/state.json`.
+//! The persisted `/model` pick, in `$GAMB_HOME/state.json`.
 //!
 //! Not in `config.toml`: that file is hand-authored, and rewriting it on every
 //! pick would destroy its comments and formatting.
@@ -22,8 +22,15 @@ pub struct ModelPrefs {
 }
 
 fn state_file_path() -> Option<PathBuf> {
-    // The config path helper owns the `$SAKANA_HOME` resolution.
+    // The config path helper owns the `$GAMB_HOME` resolution.
     let config = sakanacode_core::project_config::global_config_path()?;
+    Some(config.parent()?.join(STATE_FILE_NAME))
+}
+
+/// The write target: always under the `$GAMB_HOME` directory, even before it
+/// exists, so a pick migrates a pre-rebrand state file on the next save.
+fn state_file_path_for_write() -> Option<PathBuf> {
+    let config = sakanacode_core::project_config::global_config_path_for_write()?;
     Some(config.parent()?.join(STATE_FILE_NAME))
 }
 
@@ -37,7 +44,7 @@ pub fn load() -> ModelPrefs {
 
 /// Persist a `/model` pick as the default for future runs.
 pub fn save(model: &str, effort: Option<&str>) -> Result<()> {
-    let path = state_file_path().context("no home directory for the state file")?;
+    let path = state_file_path_for_write().context("no home directory for the state file")?;
     save_to(&path, model, effort)
 }
 

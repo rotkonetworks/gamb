@@ -11,8 +11,11 @@ fn a_closed_pipe_preserves_the_doctor_exit_status() {
     doctor
         .arg("doctor")
         .current_dir(home.path())
-        .env("SAKANA_HOME", home.path())
-        .env("SAKANA_API_KEY", "test")
+        .env("GAMB_HOME", home.path())
+        .env("GAMB_API_KEY", "test")
+        .env_remove("GAMB_REASONING_EFFORT")
+        .env_remove("SAKANA_HOME")
+        .env_remove("SAKANA_API_KEY")
         .env_remove("SAKANA_REASONING_EFFORT")
         .stdout(writer.try_clone().unwrap())
         .stderr(writer);
@@ -23,7 +26,8 @@ fn a_closed_pipe_preserves_the_doctor_exit_status() {
 
     // A fallback warning can reach the closed pipe before the report starts.
     let status = doctor
-        .env("SAKANA_REASONING_EFFORT", "unsupported")
+        .env("GAMB_REASONING_EFFORT", "unsupported")
+        .env_remove("SAKANA_REASONING_EFFORT")
         .status()
         .unwrap();
     assert!(status.success(), "{status}");

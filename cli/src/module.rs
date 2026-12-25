@@ -52,7 +52,7 @@ pub fn new_plugin(
 pub enum MiddlewareHealth {
     /// Middleware is off, or the project activation config is readable.
     Ok,
-    /// The project activation config (`.sakana/config.toml`) exists but
+    /// The project activation config (`.gamb/config.toml`) exists but
     /// cannot be read or parsed.
     ConfigError(String),
     /// Installed middleware that is active for this project but cannot load.
@@ -169,7 +169,7 @@ fn render_table(
         },
     );
     if kill_switch_off() {
-        header.push_str(&paint.dim(" · SAKANA_MIDDLEWARE=0 — nothing will load"));
+        header.push_str(&paint.dim(" · GAMB_MIDDLEWARE=0 — nothing will load"));
     }
     println!("{header}");
 
@@ -342,9 +342,10 @@ impl Row {
 
 /// Whether the core's middleware kill-switch is set to off.
 fn kill_switch_off() -> bool {
+    use sakanacode_core::constants::envkey::{var_fallback, LEGACY_MIDDLEWARE, MIDDLEWARE};
     matches!(
-        std::env::var("SAKANA_MIDDLEWARE").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
+        var_fallback(MIDDLEWARE, LEGACY_MIDDLEWARE).as_deref(),
+        Some("0") | Some("off") | Some("false")
     )
 }
 
@@ -438,7 +439,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("sakanacode-module-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".sakana")).unwrap();
+        std::fs::create_dir_all(dir.join(".gamb")).unwrap();
         dir
     }
 
@@ -468,7 +469,7 @@ mod tests {
     fn health_accepts_activation_only_config() {
         let dir = workspace("health");
         std::fs::write(
-            dir.join(".sakana/config.toml"),
+            dir.join(".gamb/config.toml"),
             "[runtime.middleware_activation]\nenabled = false\n[runtime.middleware.modules_activation]\n\"@std/skills-loader\" = false\n",
         )
         .unwrap();

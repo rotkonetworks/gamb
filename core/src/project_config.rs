@@ -1,13 +1,15 @@
-//! Sakana Code runtime config is split by scope.
+//! gamb runtime config is split by scope.
 //!
 //! Middleware implementations are discovered in the OS config directory's
 //! `ai.sakana.sakanacode/wasm_middleware` subdirectory. The user-level
-//! `$SAKANA_HOME/config.toml` (default `~/.sakana/config.toml`) stores
-//! global settings; `[runtime.middleware]` manifest paths are no longer
-//! loaded.
+//! `$GAMB_HOME/config.toml` (default `~/.gamb/config.toml`; the legacy
+//! `$SAKANA_HOME` / `~/.sakana` is still read) stores global settings;
+//! `[runtime.middleware]` manifest paths are no longer loaded.
 //!
-//! A workspace's `<workspace>/.sakana/config.toml` only controls activation.
-//! Omitted module ids are enabled, so project configuration is opt-out:
+//! A workspace's `<workspace>/.gamb/config.toml` only controls activation
+//! (the pre-rebrand `<workspace>/.sakana/config.toml` is still read when no
+//! `.gamb` config exists). Omitted module ids are enabled, so project
+//! configuration is opt-out:
 //!
 //! ```toml
 //! [runtime.middleware_activation]
@@ -25,11 +27,27 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::constants::path::{GAMB_DIR, LEGACY_SAKANA_DIR};
+
 use crate::pathutils::resolve_relative;
 
-/// The per-workspace config path: `<cwd>/.sakana/config.toml`.
+/// The per-workspace config path: `<cwd>/.gamb/config.toml`.
+///
+/// Falls back to the pre-rebrand `<cwd>/.sakana/config.toml` when no `.gamb`
+/// config exists, so activation written before the rename still applies.
+/// New writes should use [`project_config_path_for_write`].
 pub fn project_config_path(cwd: &Path) -> PathBuf {
-    cwd.join(".sakana").join("config.toml")
+    let new = cwd.join(GAMB_DIR).join("config.toml");
+    if new.exists() {
+        new
+    } else {
+        cwd.join(LEGACY_SAKANA_DIR).join("config.toml")
+    }
+}
+
+/// The per-workspace config path for writing: always `<cwd>/.gamb/config.toml`.
+pub fn project_config_path_for_write(cwd: &Path) -> PathBuf {
+    cwd.join(GAMB_DIR).join("config.toml")
 }
 
 /// Project-local middleware activation.
@@ -428,27 +446,66 @@ impl Default for MiddlewareActivation {
     }
 }
 
-/// Get the user-level sakanacode directory.
+/// Get the user-level gamb directory.
 ///
-/// Uses `$SAKANA_HOME`, defaulting to `~/.sakana`.
+/// Uses `$GAMB_HOME` (or the legacy `$SAKANA_HOME`), defaulting to `~/.gamb`.
+/// When neither variable is set and a pre-rebrand `~/.sakana` exists, reads
+/// still use it so existing state is not orphaned; new writes go to
+/// `~/.gamb` via [`global_config_dir_for_write`].
 ///
-/// A crate test that has not redirected `$SAKANA_HOME` gets `None`, so it can
-/// never reach the developer's installed middleware or credentials. Setting
-/// the variable is the sanctioned way to opt a test into a scratch directory.
+/// A crate test that has not redirected `$GAMB_HOME`/`$SAKANA_HOME` gets
+/// `None`, so it can never reach the developer's installed middleware or
+/// credentials. Setting one of the variables is the sanctioned way to opt a
+/// test into a scratch directory.
 pub fn global_config_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("SAKANA_HOME") {
+    if let Some(dir) = crate::constants::envkey::var_fallback(
+        crate::constants::envkey::HOME,
+        crate::constants::envkey::LEGACY_HOME,
+    ) {
         return Some(PathBuf::from(dir));
     }
     if cfg!(test) {
         return None;
     }
-    Some(std::env::home_dir()?.join(".sakana"))
+    let home = std::env::home_dir()?;
+    let new = home.join(GAMB_DIR);
+    if new.exists() {
+        Some(new)
+    } else {
+        let legacy = home.join(LEGACY_SAKANA_DIR);
+        if legacy.exists() {
+            Some(legacy)
+        } else {
+            Some(new)
+        }
+    }
+}
+
+/// The user-level gamb directory for writing: always `~/.gamb` unless
+/// `$GAMB_HOME`/`$SAKANA_HOME` redirects it.
+pub fn global_config_dir_for_write() -> Option<PathBuf> {
+    if let Some(dir) = crate::constants::envkey::var_fallback(
+        crate::constants::envkey::HOME,
+        crate::constants::envkey::LEGACY_HOME,
+    ) {
+        return Some(PathBuf::from(dir));
+    }
+    if cfg!(test) {
+        return None;
+    }
+    Some(std::env::home_dir()?.join(GAMB_DIR))
 }
 
 /// The user-level config path, shared by every workspace. Relative manifests in
 /// it resolve against [`global_config_dir`].
 pub fn global_config_path() -> Option<PathBuf> {
     Some(global_config_dir()?.join("config.toml"))
+}
+
+/// The user-level config path for writing: `config.toml` under
+/// [`global_config_dir_for_write`].
+pub fn global_config_path_for_write() -> Option<PathBuf> {
+    Some(global_config_dir_for_write()?.join("config.toml"))
 }
 
 /// Get the copy-only middleware installation directory in the OS config dir.
@@ -681,6 +738,30 @@ mod tests {
     }
 
     #[test]
+    fn project_config_prefers_gamb_then_falls_back_to_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join(".sakana")).unwrap();
+        std::fs::write(cwd.join(".sakana/config.toml"), "").unwrap();
+        assert_eq!(
+            project_config_path(cwd),
+            cwd.join(".sakana/config.toml"),
+            "legacy config is read when no .gamb config exists"
+        );
+        std::fs::create_dir_all(cwd.join(".gamb")).unwrap();
+        std::fs::write(cwd.join(".gamb/config.toml"), "").unwrap();
+        assert_eq!(
+            project_config_path(cwd),
+            cwd.join(".gamb/config.toml"),
+            ".gamb config wins once present"
+        );
+        assert_eq!(
+            project_config_path_for_write(cwd),
+            cwd.join(".gamb/config.toml")
+        );
+    }
+
+    #[test]
     fn middleware_config_contains_only_activation() {
         let config = MiddlewareActivation::from_toml(
             r#"
@@ -827,11 +908,13 @@ enabled = true
                     base_url: "http://127.0.0.1:8080/v1".into(),
                     model: "devstral-24b".into(),
                     api_key_env: None,
+                    reasoning_effort: None,
                 }),
                 worker: Some(crate::providers::RoleRoute {
                     base_url: "http://127.0.0.1:8081/v1".into(),
                     model: "qwen3-8b".into(),
                     api_key_env: None,
+                    reasoning_effort: Some("low".into()),
                 }),
                 ..crate::providers::RoleRouter::default()
             },

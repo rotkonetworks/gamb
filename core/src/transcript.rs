@@ -1,6 +1,8 @@
 //! Append-only JSONL transcript.
 //!
-//! One file per session under `<cwd>/.sakana/sessions/<id>.jsonl`. Every
+//! One file per session under `<cwd>/.gamb/sessions/<id>.jsonl` (the
+//! pre-rebrand `<cwd>/.sakana/sessions/` is still read when `.gamb` is
+//! absent). Every
 //! message the model sees is appended as one line, in order; resume and
 //! replay reconstruct history from this log alone (ARCHITECTURE §6 —
 //! "trajectory == messages").
@@ -20,7 +22,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::client::message::Message;
-use crate::constants::path::{SAKANA_DIR, SESSIONS_SUBDIR};
+use crate::constants::path::{GAMB_DIR, LEGACY_SAKANA_DIR, SESSIONS_SUBDIR};
 use crate::constants::session_store::{PREVIEW_LINES, SUMMARY_CHARS};
 use crate::middleware::audit::MiddlewarePointAudit;
 use crate::protocol::{EventMsg, QueueMessageState, UserInputPayload};
@@ -276,7 +278,9 @@ pub struct Transcript {
 }
 
 impl Transcript {
-    /// Open (creating) the JSONL file for `session_id` under `cwd/.sakana/sessions/`.
+    /// Open (creating) the JSONL file for `session_id` under `cwd/.gamb/sessions/`,
+    /// or under the pre-rebrand `cwd/.sakana/sessions/` when no `.gamb`
+    /// sessions directory exists yet.
     pub fn open(cwd: &Path, session_id: &str) -> Self {
         let path = session_file_path(cwd, session_id);
         let mut in_use = false;
@@ -347,31 +351,73 @@ impl Transcript {
     }
 }
 
-/// Where `cwd`'s transcripts live.
+/// Where `cwd`'s transcripts live: `<cwd>/.gamb/sessions/`, or the
+/// pre-rebrand `<cwd>/.sakana/sessions/` when `.gamb` does not exist yet, so
+/// sessions written before the rename stay openable until a new write flips
+/// the workspace over to `.gamb`.
 pub fn sessions_dir(cwd: &Path) -> PathBuf {
-    cwd.join(SAKANA_DIR).join(SESSIONS_SUBDIR)
+    let new = cwd.join(GAMB_DIR).join(SESSIONS_SUBDIR);
+    if new.exists() {
+        new
+    } else {
+        let legacy = cwd.join(LEGACY_SAKANA_DIR).join(SESSIONS_SUBDIR);
+        if legacy.exists() {
+            legacy
+        } else {
+            new
+        }
+    }
 }
 
-/// Path of the transcript file for `session_id` under `cwd`.
+/// Every sessions directory under `cwd` that may hold transcripts: `.gamb`
+/// first, then the pre-rebrand `.sakana` when it exists. Listing passes
+/// sweep both, so sessions written under either name are found even after
+/// the workspace flipped over to `.gamb`.
+pub fn sessions_dirs(cwd: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![cwd.join(GAMB_DIR).join(SESSIONS_SUBDIR)];
+    let legacy = cwd.join(LEGACY_SAKANA_DIR).join(SESSIONS_SUBDIR);
+    if legacy.exists() {
+        dirs.push(legacy);
+    }
+    dirs
+}
+
+/// The sessions directory for writing: always `<cwd>/.gamb/sessions/`.
+pub fn sessions_dir_for_write(cwd: &Path) -> PathBuf {
+    cwd.join(GAMB_DIR).join(SESSIONS_SUBDIR)
+}
+
+/// Path of the transcript file for `session_id` under `cwd`, resolving the
+/// directory through [`sessions_dir`].
 pub fn session_file_path(cwd: &Path, session_id: &str) -> PathBuf {
     sessions_dir(cwd).join(format!("{session_id}.jsonl"))
 }
 
+/// Path of the transcript file for `session_id`, always under
+/// [`sessions_dir_for_write`].
+pub fn session_file_path_for_write(cwd: &Path, session_id: &str) -> PathBuf {
+    sessions_dir_for_write(cwd).join(format!("{session_id}.jsonl"))
+}
+
 /// Remove the transcript and everything beside it under the session's id,
-/// the `<id>.files` directory included.
+/// the `<id>.files` directory included. Sweeps both the `.gamb` and the
+/// pre-rebrand `.sakana` sessions directories, so a session deleted after
+/// the workspace flipped over does not leave legacy files behind.
 pub fn remove_session_files(cwd: &Path, session_id: &str) -> std::io::Result<()> {
-    let Ok(entries) = std::fs::read_dir(sessions_dir(cwd)) else {
-        return Ok(());
-    };
     let prefix = format!("{session_id}.");
-    for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+    for dir in [GAMB_DIR, LEGACY_SAKANA_DIR] {
+        let Ok(entries) = std::fs::read_dir(cwd.join(dir).join(SESSIONS_SUBDIR)) else {
             continue;
-        }
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        } else {
-            std::fs::remove_file(entry.path())?;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
         }
     }
     Ok(())
@@ -1159,12 +1205,29 @@ mod tests {
     }
 
     #[test]
-    fn file_lands_under_sakanacode_sessions() {
+    fn file_lands_under_gamb_sessions() {
         let cwd_guard = tempfile::tempdir().unwrap();
         let cwd = cwd_guard.path().to_path_buf();
         let tx = Transcript::open(&cwd, "abc");
-        assert_eq!(tx.path(), cwd.join(".sakana/sessions/abc.jsonl").as_path());
+        assert_eq!(tx.path(), cwd.join(".gamb/sessions/abc.jsonl").as_path());
         assert!(tx.path().exists());
+    }
+
+    #[test]
+    fn legacy_sessions_dir_is_read_until_gamb_exists() {
+        let cwd_guard = tempfile::tempdir().unwrap();
+        let cwd = cwd_guard.path().to_path_buf();
+        let legacy = cwd.join(".sakana/sessions");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("old.jsonl"), "").unwrap();
+        assert_eq!(sessions_dir(&cwd), legacy);
+        assert_eq!(
+            session_file_path(&cwd, "old"),
+            legacy.join("old.jsonl"),
+            "an existing legacy transcript stays openable"
+        );
+        std::fs::create_dir_all(cwd.join(".gamb/sessions")).unwrap();
+        assert_eq!(sessions_dir(&cwd), cwd.join(".gamb/sessions"));
     }
 
     #[test]

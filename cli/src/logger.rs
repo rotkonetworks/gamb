@@ -1,4 +1,4 @@
-//! The CLI's log file, `$SAKANA_HOME/cli-log.txt`: `log` records from this
+//! The CLI's log file, `$GAMB_HOME/cli-log.txt`: `log` records from this
 //! crate and the core, panics with a backtrace, and stderr while the TUI owns
 //! the screen. One file a user can send when a run goes wrong.
 
@@ -8,9 +8,12 @@ use std::path::{Path, PathBuf};
 
 use crate::update::VERSION;
 
-/// `None` without a home folder.
+/// `None` without a home folder. Writes always target the `.gamb` home, even
+/// while a pre-rebrand one still exists.
 pub fn path() -> Option<PathBuf> {
-    Some(sakanacode_core::project_config::global_config_dir()?.join("cli-log.txt"))
+    Some(
+        sakanacode_core::project_config::global_config_dir_for_write()?.join("cli-log.txt"),
+    )
 }
 
 /// Start logging. Best-effort: a run that cannot open the file logs nothing.

@@ -1,6 +1,7 @@
 //! The index of sessions across workspaces.
 //!
-//! SQLite at `$SAKANA_HOME/sessions.db`, shared by every frontend. The
+//! SQLite at `$GAMB_HOME/sessions.db` (the pre-rebrand `$SAKANA_HOME` is
+//! still read), shared by every frontend. The
 //! transcript stays the trajectory; a row is what a list needs, and
 //! [`SessionStore::backfill`] rebuilds rows from transcripts.
 //!
@@ -89,9 +90,17 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
-    /// The default location, `$SAKANA_HOME/sessions.db`; `None` without a home.
+    /// The default location, `$GAMB_HOME/sessions.db` (falling back to the
+    /// pre-rebrand `$SAKANA_HOME` / `~/.sakana` when that is what exists);
+    /// `None` without a home.
     pub fn default_path() -> Option<PathBuf> {
         Some(crate::project_config::global_config_dir()?.join(DB_FILE))
+    }
+
+    /// The session-store location for a new store: always under
+    /// `$GAMB_HOME`/`~/.gamb`.
+    pub fn default_path_for_write() -> Option<PathBuf> {
+        Some(crate::project_config::global_config_dir_for_write()?.join(DB_FILE))
     }
 
     /// Open (creating) the store at `path` and bring its schema up to date.
@@ -111,7 +120,7 @@ impl SessionStore {
     /// be opened, logged once.
     pub fn open_default() -> Self {
         let opened = Self::default_path()
-            .ok_or_else(|| anyhow::anyhow!("no home folder for $SAKANA_HOME"))
+            .ok_or_else(|| anyhow::anyhow!("no home folder for $GAMB_HOME"))
             .and_then(|path| Self::open(&path));
         opened.unwrap_or_else(|e| {
             log::warn!("session index unavailable ({e:#}); indexing this run only");
@@ -264,16 +273,26 @@ impl SessionStore {
     /// project, so a moved folder lists again once it is opened at its new
     /// path. Unreadable files are skipped.
     pub fn backfill(&self, project: &Path) -> Result<()> {
-        let Ok(entries) = std::fs::read_dir(transcript::sessions_dir(project)) else {
-            return Ok(());
-        };
         let key = project_key(project);
         let known: HashSet<String> = self.with_conn(|conn| {
             conn.prepare("SELECT id FROM sessions WHERE project = ?1")?
                 .query_map([&key], |r| r.get(0))?
                 .collect()
         })?;
-        for path in entries.flatten().map(|entry| entry.path()) {
+        // Sweep both the `.gamb` and the pre-rebrand `.sakana` sessions
+        // directories; a session id is indexed once regardless of which one
+        // holds its transcript.
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for dir in transcript::sessions_dirs(project) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            paths.extend(entries.flatten().map(|entry| entry.path()));
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        for path in paths {
             // Headless exec writes `<id>.events.jsonl` beside the transcript.
             // That file is a native event log, not a second session.
             if path

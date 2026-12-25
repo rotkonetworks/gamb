@@ -228,6 +228,9 @@ impl Client {
             "stream": true,
             "stream_options": { "include_usage": true },
         });
+        if let Some(effort) = &self.reasoning_effort {
+            body["reasoning_effort"] = serde_json::json!(effort);
+        }
         let chat_tools: Vec<Value> = tools
             .iter()
             .map(|t| {
@@ -447,7 +450,7 @@ mod tests {
     #[ignore = "hits the live Sakana AI API; run with --ignored"]
     async fn input_image_reaches_the_model() {
         let client = crate::client::LlmClient::from_env().expect(
-            "need an API key: run `sakana login` or set SAKANA_API_KEY (model defaults to fugu)",
+            "need an API key: run `gamb login` or set GAMB_API_KEY (model defaults to fugu)",
         );
 
         let mut user =
@@ -612,6 +615,64 @@ mod tests {
             )
             .await
             .expect("blank effort omits the reasoning field");
+    }
+
+    #[tokio::test]
+    async fn chat_completions_forwards_reasoning_effort_only_when_set() {
+        use wiremock::matchers::body_partial_json;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(body_partial_json(serde_json::json!({"reasoning_effort": "low"})))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                "data: [DONE]\n\n",
+                "text/event-stream",
+            ))
+            .mount(&server)
+            .await;
+
+        Client::new(server.uri(), "key", "model")
+            .with_wire_api(WireApi::ChatCompletions)
+            .with_reasoning_effort("low")
+            .stream(
+                &[Message::user("hi")],
+                &[],
+                NullHandler,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("chat completions carried reasoning_effort");
+
+        struct NoReasoningEffortField;
+        impl wiremock::Match for NoReasoningEffortField {
+            fn matches(&self, request: &wiremock::Request) -> bool {
+                serde_json::from_slice::<Value>(&request.body)
+                    .is_ok_and(|body| body.get("reasoning_effort").is_none())
+            }
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(NoReasoningEffortField)
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                "data: [DONE]\n\n",
+                "text/event-stream",
+            ))
+            .mount(&server)
+            .await;
+
+        Client::new(server.uri(), "key", "model")
+            .with_wire_api(WireApi::ChatCompletions)
+            .with_reasoning_effort("  ")
+            .stream(
+                &[Message::user("hi")],
+                &[],
+                NullHandler,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("blank effort omits reasoning_effort on chat completions");
     }
 
     /// The `web_search` tool is on the wire by default and gone when the

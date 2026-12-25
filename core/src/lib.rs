@@ -316,9 +316,9 @@ enabled = true
         init_test_logger();
         let cwd_guard = tempfile::tempdir().unwrap();
         let cwd = cwd_guard.path().to_path_buf();
-        std::fs::create_dir_all(cwd.join(".sakana")).unwrap();
+        std::fs::create_dir_all(cwd.join(".gamb")).unwrap();
         std::fs::write(
-            cwd.join(".sakana/config.toml"),
+            cwd.join(".gamb/config.toml"),
             "[runtime.middleware_activation.modules]\n\"@std/output-limit\" = false\n",
         )
         .unwrap();

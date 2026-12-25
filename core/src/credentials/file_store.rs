@@ -1,5 +1,6 @@
-//! `~/.sakana/credentials.json`, owner-only (0600) and on the sandbox
-//! secret floor ([`crate::policy`]'s `SECRET_SUBPATHS`).
+//! `~/.gamb/credentials.json` (the pre-rebrand `~/.sakana/` copy is still
+//! read), owner-only (0600) and on the sandbox secret floor
+//! ([`crate::policy`]'s `SECRET_SUBPATHS`).
 //!
 //! A single JSON map of qualified name -> blob, replaced atomically on
 //! every write. A malformed file reads as empty (same posture as
@@ -26,22 +27,55 @@ struct Vault {
 }
 
 pub fn get(qualified: &str) -> Option<String> {
-    get_at(&vault_path()?, qualified)
+    // Prefer the new vault; fall back to a pre-rebrand vault still holding
+    // the only copy of a credential.
+    if let Some(value) = vault_path().and_then(|path| get_at(&path, qualified)) {
+        return Some(value);
+    }
+    legacy_vault_path().and_then(|path| get_at(&path, qualified))
 }
 
 pub fn set(qualified: &str, value: &str) -> Result<KeyStore> {
-    let path = vault_path().context("no home directory for credentials file")?;
-    set_at(&path, qualified, value)?;
+    let path = vault_path_for_write().context("no home directory for credentials file")?;
+    // Migrate the legacy vault into the new one on first write, so keys
+    // stored before the rename are not stranded.
+    let mut map = read(&path);
+    if let Some(legacy) = legacy_vault_path() {
+        for (key, value_) in read(&legacy) {
+            map.entry(key).or_insert(value_);
+        }
+    }
+    map.insert(qualified.to_owned(), value.to_owned());
+    write(&path, &map)?;
     Ok(KeyStore::File(path))
 }
 
 pub fn delete(qualified: &str) -> Result<bool> {
-    let path = vault_path().context("no home directory for credentials file")?;
-    delete_at(&path, qualified)
+    let path = vault_path_for_write().context("no home directory for credentials file")?;
+    if delete_at(&path, qualified)? {
+        return Ok(true);
+    }
+    Ok(legacy_vault_path()
+        .is_some_and(|legacy| delete_at(&legacy, qualified).unwrap_or(false)))
 }
 
 fn vault_path() -> Option<PathBuf> {
     Some(crate::project_config::global_config_dir()?.join(CREDENTIALS_FILE))
+}
+
+/// The vault location for writing: always under `$GAMB_HOME`/`~/.gamb`.
+fn vault_path_for_write() -> Option<PathBuf> {
+    Some(crate::project_config::global_config_dir_for_write()?.join(CREDENTIALS_FILE))
+}
+
+/// The pre-rebrand vault, when it still exists at a different location than
+/// the current one.
+fn legacy_vault_path() -> Option<PathBuf> {
+    let current = vault_path()?;
+    let home = std::env::home_dir()?;
+    let legacy = home.join(crate::constants::path::LEGACY_SAKANA_DIR)
+        .join(CREDENTIALS_FILE);
+    (legacy != current && legacy.exists()).then_some(legacy)
 }
 
 fn get_at(path: &Path, qualified: &str) -> Option<String> {

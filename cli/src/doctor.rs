@@ -30,7 +30,7 @@ pub async fn run(
         ..
     } = client;
 
-    // Mirror `Client::from_env`'s key resolution: SAKANA_API_KEY first, then the
+    // Mirror `Client::from_env`'s key resolution: GAMB_API_KEY first, then the
     // key stored by `login`.
     let has_env_key = providers::active().api_key_from_env().is_some();
     let has_key = has_env_key || sakanacode_core::credentials::load_api_key().is_some();

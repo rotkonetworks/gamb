@@ -537,6 +537,7 @@ pub(crate) mod test_support {
 
     pub(crate) struct EnvGuard {
         home: Option<String>,
+        legacy_home: Option<String>,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -545,7 +546,8 @@ pub(crate) mod test_support {
         // Drop already restored the env, so the state is still consistent.
         let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         EnvGuard {
-            home: std::env::var("SAKANA_HOME").ok(),
+            home: std::env::var("GAMB_HOME").ok(),
+            legacy_home: std::env::var("SAKANA_HOME").ok(),
             _lock: lock,
         }
     }
@@ -553,6 +555,10 @@ pub(crate) mod test_support {
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             match &self.home {
+                Some(home) => std::env::set_var("GAMB_HOME", home),
+                None => std::env::remove_var("GAMB_HOME"),
+            }
+            match &self.legacy_home {
                 Some(home) => std::env::set_var("SAKANA_HOME", home),
                 None => std::env::remove_var("SAKANA_HOME"),
             }

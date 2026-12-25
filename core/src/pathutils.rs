@@ -309,7 +309,7 @@ fn atomic_temp_options(_replacing: bool) -> OpenOptions {
 /// still has a temp sibling.
 fn temp_sibling_rel(rel: &Path) -> PathBuf {
     let nonce: u64 = rand::random();
-    let tmp = format!(".sakana-{nonce:x}.tmp");
+    let tmp = format!(".gamb-{nonce:x}.tmp");
     match rel.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp),
         _ => PathBuf::from(tmp),

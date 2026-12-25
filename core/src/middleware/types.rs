@@ -353,7 +353,7 @@ mod tests {
             mime: "image/png".to_owned(),
             size: 8,
             sha256: "ab".repeat(32),
-            path: Some(".sakana/sessions/s.files/abababab-shot.png".to_owned()),
+            path: Some(".gamb/sessions/s.files/abababab-shot.png".to_owned()),
             data_url: "data:image/png;base64,AA".to_owned(),
         }];
 

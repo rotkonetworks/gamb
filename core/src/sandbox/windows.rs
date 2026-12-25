@@ -784,10 +784,11 @@ mod tests {
         // SAFETY: no other test in this module reads these variables.
         unsafe {
             std::env::set_var("SAKANA_API_KEY", "key");
+            std::env::set_var("GAMB_API_KEY", "key");
             std::env::set_var("SAKANACODE_TEST_KEPT", "kept");
         }
-        let script = "\"$env:SAKANACODE_TEST_KEPT/$env:SAKANA_API_KEY\"";
-        assert_eq!(f.run(&f.policy(), script).await.stdout, "kept/");
+        let script = "\"$env:SAKANACODE_TEST_KEPT/$env:SAKANA_API_KEY/$env:GAMB_API_KEY\"";
+        assert_eq!(f.run(&f.policy(), script).await.stdout, "kept//");
     }
 
     #[tokio::test]

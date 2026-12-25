@@ -4,9 +4,9 @@
 //! disturbs a live session — it applies on restart.
 //!
 //! ```text
-//! $SAKANA_HOME/cli/versions/<version>/gamb
-//! $SAKANA_HOME/cli/current -> versions/<version>
-//! ~/.local/bin/gamb  -> $SAKANA_HOME/cli/current/gamb
+//! $GAMB_HOME/cli/versions/<version>/gamb
+//! $GAMB_HOME/cli/current -> versions/<version>
+//! ~/.local/bin/gamb  -> $GAMB_HOME/cli/current/gamb
 //! ```
 //!
 //! The CLI release publishes, under the bucket's `cli/` root, a `feeds/<channel>`
@@ -29,13 +29,17 @@ use sakanacode_core::providers;
 
 /// The running version: the stamp CI bakes into release builds, else the
 /// crate version.
-pub const VERSION: &str = match option_env!("SAKANA_RELEASE_VERSION") {
+pub const VERSION: &str = match option_env!("GAMB_RELEASE_VERSION") {
     Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
+    None => match option_env!("SAKANA_RELEASE_VERSION") {
+        Some(version) => version,
+        None => env!("CARGO_PKG_VERSION"),
+    },
 };
 
 /// Only stamped release builds update; a source build never replaces itself.
-const RELEASE: bool = option_env!("SAKANA_RELEASE_VERSION").is_some();
+const RELEASE: bool = option_env!("GAMB_RELEASE_VERSION").is_some()
+    || option_env!("SAKANA_RELEASE_VERSION").is_some();
 
 const BIN: &str = "gamb";
 const CHANNEL: &str = crate::build_constants::UPDATER_CHANNEL;
@@ -54,9 +58,12 @@ const FISH_PATH_LINE: &str = "fish_add_path --global $HOME/.local/bin";
 /// throwaway key for local testing; it is baked in, never read at runtime,
 /// and ignored by `--release` builds, so a stray variable in CI cannot change
 /// what a published binary trusts.
-const PUBKEYS: &[&str] = match option_env!("SAKANA_UPDATE_PUBKEY") {
+const PUBKEYS: &[&str] = match option_env!("GAMB_UPDATE_PUBKEY") {
     Some(key) if cfg!(debug_assertions) => &[key],
-    _ => &[GUI_PUBKEY, STANDBY_PUBKEY],
+    _ => match option_env!("SAKANA_UPDATE_PUBKEY") {
+        Some(key) if cfg!(debug_assertions) => &[key],
+        _ => &[GUI_PUBKEY, STANDBY_PUBKEY],
+    },
 };
 const GUI_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM0RDhEOTUyMzFDQjhFMUEKUldRYWpzc3hVdG5ZeE4wRXM5TXJiaXZ5dXl2TFJ5akJYM2RacUw3dm5ubFhjaXJPQnhrNXlYaWoK";
 /// Same key as `updater::STANDBY_PUBKEY` in tauri/src-tauri/src/constants.rs.
@@ -138,7 +145,9 @@ pub fn install() -> Result<()> {
                 .map(PathBuf::from)
                 .filter(|dir| dir.is_absolute())
         };
-        let profile = match std::env::var_os("SAKANA_NO_MODIFY_PATH") {
+        let profile = match std::env::var_os("GAMB_NO_MODIFY_PATH")
+            .or_else(|| std::env::var_os("SAKANA_NO_MODIFY_PATH"))
+        {
             Some(_) => None,
             None => shell_profile(
                 &std::env::var("SHELL").unwrap_or_default(),
@@ -269,7 +278,8 @@ pub fn describe() -> String {
 
 /// Keep a release build current while the TUI runs: check shortly after
 /// launch, then every few hours, and report each change. The channel closes
-/// at once for source builds and under `SAKANA_DISABLE_AUTOUPDATE`.
+/// at once for source builds and under `GAMB_DISABLE_AUTOUPDATE` (legacy
+/// `SAKANA_DISABLE_AUTOUPDATE` still works).
 pub fn spawn_background() -> mpsc::Receiver<Status> {
     let (tx, rx) = mpsc::channel(1);
     let (true, Ok(running), Ok(root), Ok(exe)) = (
@@ -328,12 +338,19 @@ async fn check(root: &Path, managed: bool, running: &Version) -> Option<Status> 
 }
 
 fn auto_update_disabled() -> bool {
-    std::env::var_os("SAKANA_DISABLE_AUTOUPDATE").is_some_and(|v| !v.is_empty() && v != "0")
+    // `GAMB_DISABLE_AUTOUPDATE` first, legacy `SAKANA_DISABLE_AUTOUPDATE` as
+    // fallback; either spelling with an empty or "0" value keeps updates on.
+    for name in ["GAMB_DISABLE_AUTOUPDATE", "SAKANA_DISABLE_AUTOUPDATE"] {
+        if std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0") {
+            return true;
+        }
+    }
+    false
 }
 
-/// `$SAKANA_HOME/cli`: the installed versions and the `current` link.
+/// `$GAMB_HOME/cli`: the installed versions and the `current` link.
 fn root() -> Result<PathBuf> {
-    Ok(sakanacode_core::project_config::global_config_dir()
+    Ok(sakanacode_core::project_config::global_config_dir_for_write()
         .context("no home directory")?
         .join("cli"))
 }
@@ -385,7 +402,11 @@ fn platform() -> Result<String> {
 /// The release host. Overridable for testing against a local feed; the
 /// signature check still pins releases to the embedded key.
 fn base_url() -> String {
-    base_url_or_default(std::env::var("SAKANA_UPDATE_BASE_URL").ok())
+    base_url_or_default(
+        std::env::var("GAMB_UPDATE_BASE_URL")
+            .or_else(|_| std::env::var("SAKANA_UPDATE_BASE_URL"))
+            .ok(),
+    )
 }
 
 fn base_url_or_default(runtime_override: Option<String>) -> String {
@@ -566,7 +587,7 @@ fn lock(root: &Path, wait: bool) -> Result<Option<fs::File>> {
 /// returns the link.
 fn adopt(exe: &Path, version: &Version, root: &Path, bin_dir: &Path) -> Result<PathBuf> {
     // The launcher's target resolves from `bin_dir`, so a relative
-    // `$SAKANA_HOME` must not reach it.
+    // `$GAMB_HOME` must not reach it.
     let root = &std::path::absolute(root)?;
     let link = bin_dir.join(BIN);
     // Replace only a link: a real file there is an install this tool does not own.
@@ -704,7 +725,8 @@ mod tests {
 
     #[test]
     fn the_runtime_override_wins_over_the_built_in_release_host() {
-        let built_in = option_env!("SAKANA_CODE_BUILD_UPDATER_BASE_URL")
+        let built_in = option_env!("GAMB_CODE_BUILD_UPDATER_BASE_URL")
+            .or(option_env!("SAKANA_CODE_BUILD_UPDATER_BASE_URL"))
             .filter(|url| !url.is_empty())
             .unwrap_or("https://dl.code.sakana.ai/cli");
         assert_eq!(base_url_or_default(None), built_in.trim_end_matches('/'));
@@ -855,11 +877,11 @@ mod tests {
         assert_eq!(fs::read_to_string(&link).unwrap(), "someone else's");
     }
 
-    /// A relative `$SAKANA_HOME` still yields a launcher that runs: the link
+    /// A relative `$GAMB_HOME` still yields a launcher that runs: the link
     /// target must not resolve against `bin_dir`.
     #[test]
     fn a_relative_home_still_links_a_working_launcher() {
-        // `SAKANA_HOME=.sakana`: a home under the cwd, spelled relative to it.
+        // `GAMB_HOME=.gamb`: a home under the cwd, spelled relative to it.
         let cwd_home = tempfile::tempdir_in(".").unwrap();
         let root = Path::new(".")
             .join(cwd_home.path().file_name().unwrap())

@@ -1185,12 +1185,12 @@ mod tests {
     /// `/model` opens the picker; arrows + Enter walk model → effort → apply.
     #[tokio::test]
     async fn slash_model_picks_model_then_effort_and_requests_respawn() {
-        // The apply writes `$SAKANA_HOME/state.json` — point it at a scratch
+        // The apply writes `$GAMB_HOME/state.json` — point it at a scratch
         // dir so the test never touches ~/.sakana.
         let _env = env_guard();
         let home =
             std::env::temp_dir().join(format!("sakanacode-keys-test-home-{}", std::process::id()));
-        std::env::set_var("SAKANA_HOME", &home);
+        std::env::set_var("GAMB_HOME", &home);
         let mut app = mk();
         app.composer.set("/model".to_string());
         app.submit();
@@ -1361,7 +1361,7 @@ mod tests {
     async fn slash_effort_picks_an_effort_for_the_live_model() {
         let _env = env_guard();
         let home = tempfile::tempdir().unwrap();
-        std::env::set_var("SAKANA_HOME", home.path());
+        std::env::set_var("GAMB_HOME", home.path());
         let mut app = mk();
         let model = app.model.clone();
         app.composer.set("/effort".to_string());
@@ -1397,7 +1397,7 @@ mod tests {
     async fn slash_effort_with_a_level_applies_it_directly() {
         let _env = env_guard();
         let home = tempfile::tempdir().unwrap();
-        std::env::set_var("SAKANA_HOME", home.path());
+        std::env::set_var("GAMB_HOME", home.path());
         let mut app = mk();
         let offered = sakanacode_core::model_catalog::reasoning_efforts(&app.model);
         let last = offered.last().unwrap().as_str();

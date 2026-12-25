@@ -117,7 +117,14 @@ async fn stream_summary_with_trim(
                 },
             );
         });
-        match session.client().stream(&input, &[], handler, cancel).await {
+        let mut compact_client = session.client().clone();
+        if let Some(effort) = crate::project_config::RolesConfig::load_global()
+            .resolve(crate::providers::ModelRole::Compact)
+            .and_then(|r| r.reasoning_effort.as_deref())
+        {
+            compact_client = compact_client.with_reasoning_effort(effort);
+        }
+        match compact_client.stream(&input, &[], handler, cancel).await {
             Ok(reply) => {
                 // Summarization is real spend: fold it into the metrics.
                 // (`context_tokens` is overwritten right after by the

@@ -44,12 +44,15 @@ pub fn loopback_retry_schedule() -> StdSchedule {
         .with_max_attempts(LOOPBACK_MAX_RETRIES)
 }
 
-/// The default policy with `SAKANA_MAX_RETRIES` honored when set.
+/// The default policy with `GAMB_MAX_RETRIES` (or the legacy
+/// `SAKANA_MAX_RETRIES`) honored when set.
 fn from_env() -> StdSchedule {
-    let max_retries = std::env::var("SAKANA_MAX_RETRIES")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_MAX_RETRIES);
+    let max_retries = crate::constants::envkey::var_fallback(
+        crate::constants::envkey::MAX_RETRIES,
+        crate::constants::envkey::LEGACY_MAX_RETRIES,
+    )
+    .and_then(|value| value.parse::<usize>().ok())
+    .unwrap_or(DEFAULT_MAX_RETRIES);
     retry_schedule(max_retries)
 }
 

@@ -1,6 +1,6 @@
 //! Files attached to a user message, kept beside the session's transcript.
 //!
-//! A frontend copies a file into `<cwd>/.sakana/sessions/<id>.files/` with
+//! A frontend copies a file into `<cwd>/.gamb/sessions/<id>.files/` with
 //! [`keep`] as it submits the message; the session only reads kept files.
 //! Images reach the model as vision parts, other files are named by path.
 
@@ -15,7 +15,7 @@ use file_format::FileFormat;
 use sha2::{Digest, Sha256};
 
 use crate::client::message::Message;
-use crate::constants::path::{SAKANA_DIR, SESSIONS_SUBDIR, SESSION_FILES_SUFFIX};
+use crate::constants::path::{GAMB_DIR, LEGACY_SAKANA_DIR, SESSIONS_SUBDIR, SESSION_FILES_SUFFIX};
 use crate::pathutils::write_atomic_in_dir;
 use crate::protocol::Attachment;
 
@@ -94,19 +94,30 @@ pub fn fork(
         }
     }
     if let Some(content) = &mut message.content {
-        *content = content.replace(
-            &format!("{}/", files_dir(source_id)),
-            &format!("{}/", files_dir(session_id)),
-        );
+        // The source message may name either the current or the legacy
+        // `.sakana` folder; the copy always points at the new one.
+        for prefix in [GAMB_DIR, LEGACY_SAKANA_DIR] {
+            *content = content.replace(
+                &format!("{prefix}/{SESSIONS_SUBDIR}/{source_id}.{SESSION_FILES_SUFFIX}/"),
+                &format!("{}/", files_dir(session_id)),
+            );
+        }
     }
     Ok(())
 }
 
-/// The kept file of a record: `<cwd>/.sakana/sessions/<id>.files/<name>` and
-/// nothing else, since frontends pass records back from a webview.
+/// The kept file of a record: `<cwd>/.gamb/sessions/<id>.files/<name>` (or
+/// the pre-rebrand `.sakana` folder) and nothing else, since frontends pass
+/// records back from a webview.
 pub fn resolve(cwd: &Path, session_id: &str, attachment: &Attachment) -> Option<PathBuf> {
     let path = Path::new(attachment.path.as_deref()?);
-    let mut name = path.strip_prefix(files_dir(session_id)).ok()?.components();
+    let accepted = [GAMB_DIR, LEGACY_SAKANA_DIR].map(|dir| {
+        format!("{dir}/{SESSIONS_SUBDIR}/{session_id}.{SESSION_FILES_SUFFIX}")
+    });
+    let mut name = accepted
+        .into_iter()
+        .find_map(|dir| path.strip_prefix(dir).ok())?
+        .components();
     matches!(
         (name.next(), name.next()),
         (Some(Component::Normal(_)), None)
@@ -174,7 +185,7 @@ pub(crate) fn describe_files(cwd: &Path, session_id: &str, attachments: &[Attach
 
 /// The session's files folder, relative to the working directory.
 fn files_dir(session_id: &str) -> String {
-    format!("{SAKANA_DIR}/{SESSIONS_SUBDIR}/{session_id}.{SESSION_FILES_SUFFIX}")
+    format!("{GAMB_DIR}/{SESSIONS_SUBDIR}/{session_id}.{SESSION_FILES_SUFFIX}")
 }
 
 fn encode(mime: &str, bytes: &[u8]) -> String {
@@ -253,7 +264,7 @@ mod tests {
         let source = dir.path().join("src").join("photo (1).txt");
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
         std::fs::write(&source, PNG).unwrap();
-        let files_dir = dir.path().join(".sakana/sessions/s1.files");
+        let files_dir = dir.path().join(".gamb/sessions/s1.files");
 
         // One unreadable file keeps none of them.
         let gone = attachment("image/png", Some("/nowhere/x.png"));
@@ -265,7 +276,7 @@ mod tests {
         assert_eq!(
             path,
             format!(
-                ".sakana/sessions/s1.files/{}-photo__1_.txt",
+                ".gamb/sessions/s1.files/{}-photo__1_.txt",
                 &kept[0].sha256[..8]
             )
         );
@@ -304,7 +315,7 @@ mod tests {
 
         // A symlink where the copy goes is replaced, not followed.
         let (dir, kept) = project(&|cwd| {
-            let files = cwd.join(".sakana/sessions/s1.files");
+            let files = cwd.join(".gamb/sessions/s1.files");
             std::fs::create_dir_all(&files).unwrap();
             symlink(&untouched, files.join(&name)).unwrap();
         });
@@ -314,7 +325,7 @@ mod tests {
         );
 
         // A folder on the way that leads outside is refused, at any depth.
-        for link in [".sakana", ".sakana/sessions", ".sakana/sessions/s1.files"] {
+        for link in [".gamb", ".gamb/sessions", ".gamb/sessions/s1.files"] {
             let (_dir, kept) = project(&|cwd| {
                 let link = cwd.join(link);
                 std::fs::create_dir_all(link.parent().unwrap()).unwrap();
@@ -347,7 +358,7 @@ mod tests {
         ));
 
         fork(source.path(), "s1", fork_dir.path(), "s2", &mut message).unwrap();
-        std::fs::remove_dir_all(source.path().join(".sakana")).unwrap();
+        std::fs::remove_dir_all(source.path().join(".gamb")).unwrap();
 
         let copy = &message.attachments[0];
         assert_eq!(copy.name, "r e p o r t.pdf");
@@ -372,18 +383,24 @@ mod tests {
     #[test]
     fn resolve_accepts_only_a_file_of_the_session() {
         let cwd = Path::new("/w");
-        let kept = ".sakana/sessions/s1.files/ab-x.png";
-        assert_eq!(
-            resolve(cwd, "s1", &attachment("image/png", Some(kept))),
-            Some(PathBuf::from("/w/.sakana/sessions/s1.files/ab-x.png"))
-        );
+        // New records live under `.gamb`; pre-rebrand ones still resolve.
+        for kept in [
+            ".gamb/sessions/s1.files/ab-x.png",
+            ".sakana/sessions/s1.files/ab-x.png",
+        ] {
+            assert_eq!(
+                resolve(cwd, "s1", &attachment("image/png", Some(kept))),
+                Some(PathBuf::from(format!("/w/{kept}")))
+            );
+        }
         for rejected in [
             "src/main.rs",
             "../x",
             "/etc/x",
-            ".sakana/sessions/s1.files",
-            ".sakana/sessions/s1.files/link/x.png",
-            ".sakana/sessions/s1.files/../s1.jsonl",
+            ".gamb/sessions/s1.files",
+            ".gamb/sessions/s1.files/link/x.png",
+            ".gamb/sessions/s1.files/../s1.jsonl",
+            ".gamb/sessions/s2.files/ab-x.png",
             ".sakana/sessions/s2.files/ab-x.png",
         ] {
             assert_eq!(
@@ -394,7 +411,11 @@ mod tests {
         }
         assert_eq!(resolve(cwd, "s1", &attachment("image/png", None)), None);
         assert_eq!(
-            resolve(cwd, "s2", &attachment("image/png", Some(kept))),
+            resolve(
+                cwd,
+                "s2",
+                &attachment("image/png", Some(".gamb/sessions/s1.files/ab-x.png"))
+            ),
             None,
             "another session's file"
         );

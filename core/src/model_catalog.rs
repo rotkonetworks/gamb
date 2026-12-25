@@ -15,12 +15,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::LlmError;
 use crate::constants::agent::{AUTO_COMPACT_WINDOW_PERCENT, FALLBACK_AUTO_COMPACT_TOKEN_LIMIT};
-use crate::constants::path::MODELS_CACHE_FILE;
+use crate::constants::path::{LEGACY_SAKANA_DIR, MODELS_CACHE_FILE};
 use crate::providers;
 
 static MODELS: LazyLock<RwLock<Vec<ModelMetadata>>> = LazyLock::new(|| {
-    let cached =
-        cache_path().map_or_default(|path| CacheFile::read(&path).take(&providers::active().id));
+    // Prefer the `.gamb` cache; a still-unmigrated `.sakana` cache is the
+    // only copy of fetched lists until the next refresh overwrites it.
+    let mut cached = cache_path().map_or_default(|path| {
+        CacheFile::read(&path).take(&providers::active().id)
+    });
+    if cached.is_empty() {
+        cached = legacy_cache_path().map_or_default(|path| {
+            CacheFile::read(&path).take(&providers::active().id)
+        });
+    }
     RwLock::new(cached)
 });
 
@@ -90,7 +98,7 @@ pub async fn refresh(api_key: &str) -> Result<Vec<String>, LlmError> {
 /// spans the cache update, so two refreshes can't interleave it.
 pub(crate) fn update(fetched: Vec<ModelMetadata>) {
     let mut models = MODELS.write().unwrap();
-    if let Some(path) = cache_path() {
+    if let Some(path) = cache_path_for_write() {
         save(&path, &providers::active().id, &fetched);
     }
     *models = fetched;
@@ -184,6 +192,20 @@ pub fn auto_compact_limit(model_id: Option<&str>, user_override: Option<u64>) ->
 
 fn cache_path() -> Option<PathBuf> {
     Some(crate::project_config::global_config_dir()?.join(MODELS_CACHE_FILE))
+}
+
+/// The cache path for writing: always under `~/.gamb`, even before it exists.
+fn cache_path_for_write() -> Option<PathBuf> {
+    Some(
+        crate::project_config::global_config_dir_for_write()?.join(MODELS_CACHE_FILE),
+    )
+}
+
+/// The pre-rebrand `~/.sakana` cache, consulted only when no `.gamb` cache
+/// has been written yet.
+fn legacy_cache_path() -> Option<PathBuf> {
+    let home = std::env::home_dir()?;
+    Some(home.join(LEGACY_SAKANA_DIR).join(MODELS_CACHE_FILE))
 }
 
 /// Store `fetched` as `provider`'s list in the cache at `path`, keeping the

@@ -542,20 +542,31 @@ mod tests {
     #[test]
     fn the_selected_items_description_is_ink() {
         let ob = Onboarding::new(Context::Launch);
-        let desc_fg = |selected: usize, needle: &str| {
+        // `pick_lines` lays out, per item: title row, description row
+        // (leading indent span, then the styled description), blank row.
+        // Index the description spans by position instead of matching on
+        // their text: the paste description depends on whether a provider
+        // console is configured in the ambient state directory.
+        let desc_fgs = |selected: usize| {
             let mut lines = Vec::new();
             ob.pick_lines(selected, &mut lines);
             lines
                 .iter()
-                .flat_map(|l| l.spans.iter())
-                .find(|s| s.content.contains(needle))
-                .and_then(|s| s.style.fg)
+                .filter(|l| {
+                    l.spans.len() == 2
+                        && !l.spans[0].content.is_empty()
+                        && l.spans[0].content.trim().is_empty()
+                        && !l.spans[1]
+                            .content
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_digit())
+                })
+                .filter_map(|l| l.spans[1].style.fg)
+                .collect::<Vec<_>>()
         };
-        let (browser, paste) = ("The console opens", "Create one at");
-        assert_eq!(desc_fg(0, browser), Some(theme::ink()));
-        assert_eq!(desc_fg(0, paste), Some(theme::dim()));
-        assert_eq!(desc_fg(1, browser), Some(theme::dim()));
-        assert_eq!(desc_fg(1, paste), Some(theme::ink()));
+        assert_eq!(desc_fgs(0), vec![theme::ink(), theme::dim()]);
+        assert_eq!(desc_fgs(1), vec![theme::dim(), theme::ink()]);
     }
 
     /// The underline hugs the URL: indent cells stay plain.

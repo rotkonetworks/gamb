@@ -460,7 +460,7 @@ mod tests {
 
     /// The contract the confined modes rely on since the read/write split:
     /// home is readable through the FILE TOOLS too (skills under
-    /// `~/.sakana/skills` must load), the secret floor stays closed, and
+    /// `~/.gamb/skills` must load), the secret floor stays closed, and
     /// reads outside the workspace and home stay denied.
     #[test]
     fn confined_modes_read_home_but_not_secrets() {
@@ -469,6 +469,10 @@ mod tests {
             let p = policy_for(mode, Path::new("/w"), true);
             assert!(
                 p.check_read(&home.join(".sakana/skills/demo/SKILL.md")),
+                "{mode:?}: skills under home must be readable"
+            );
+            assert!(
+                p.check_read(&home.join(".gamb/skills/demo/SKILL.md")),
                 "{mode:?}: skills under home must be readable"
             );
             // TODO: ".ssh" is tentatively excluded from the secret to allow CLI tools that
