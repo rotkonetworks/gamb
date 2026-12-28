@@ -41,11 +41,16 @@ use crate::spawn::ClientSettings;
 
 /// The client a TUI session runs on.
 fn client(settings: &ClientSettings) -> Result<LlmClient> {
-    Ok(settings
+    let base = settings
         .client()?
         .with_metadata([("client", "gamb")])
-        .with_client_name(&format!("gamb-cli/{}", crate::update::VERSION))
-        .with_retry())
+        .with_client_name(&format!("gamb-cli/{}", crate::update::VERSION));
+    // Pools handle failover across providers directly without an outer retry loop.
+    if base.is_pool() {
+        Ok(base)
+    } else {
+        Ok(base.with_retry())
+    }
 }
 
 /// Parse project activation BEFORE any screen setup so config errors remain
@@ -66,31 +71,60 @@ fn middleware_notes(cwd: &std::path::Path) -> Vec<String> {
 /// Model discovery: one background fetch, from the same env the client was
 /// built from. It refreshes core's model catalog and cache, which sessions
 /// read live, and answers the `/model` picker with the live list.
-pub(crate) fn spawn_model_discovery() -> oneshot::Receiver<Vec<String>> {
+pub(crate) fn spawn_model_discovery(provider_id: Option<&str>) -> oneshot::Receiver<Vec<String>> {
     let (models_tx, models_rx) = oneshot::channel();
-    let api_key = api_key();
+    let provider = resolve_provider(provider_id);
+    let api_key = api_key_for(&provider);
     tokio::spawn(async move {
-        if let Ok(models) = sakanacode_core::model_catalog::refresh(&api_key).await {
+        if let Ok(models) = sakanacode_core::model_catalog::refresh_for(&provider, &api_key).await {
             let _ = models_tx.send(models);
         }
     });
     models_rx
 }
 
+/// Background-refresh live model catalogs for every authenticated provider in
+/// a multi-provider pool so `provider_models` stays warm across failovers.
+pub(crate) fn spawn_pool_model_discovery(pool_specs: Vec<String>) {
+    for spec in pool_specs {
+        let canonical = sakanacode_core::providers::ModelRef::parse(&spec)
+            .map(|mr| mr.provider)
+            .unwrap_or_else(|| crate::auth::resolve_alias(&spec).to_owned());
+        let Some(provider) = providers::by_id(&canonical) else {
+            continue;
+        };
+        let api_key = api_key_for(&provider);
+        if !provider.is_loopback() && api_key.trim().is_empty() {
+            continue;
+        }
+        tokio::spawn(async move {
+            let _ = sakanacode_core::model_catalog::refresh_for(&provider, &api_key).await;
+        });
+    }
+}
+
+fn resolve_provider(provider_id: Option<&str>) -> providers::Provider {
+    provider_id
+        .and_then(providers::by_id)
+        .unwrap_or_else(|| providers::active().clone())
+}
+
 /// The key the client is built with: the environment's, else the stored one.
-fn api_key() -> String {
-    providers::active()
+fn api_key_for(provider: &providers::Provider) -> String {
+    provider
         .api_key_from_env()
+        .or_else(|| sakanacode_core::credentials::load_provider_api_key(&provider.id))
         .or_else(sakanacode_core::credentials::load_api_key)
         .unwrap_or_default()
 }
 
 /// Ask the provider for the user's quota, for `/usage`.
-pub(crate) fn spawn_quota_query() -> oneshot::Receiver<Quota> {
+pub(crate) fn spawn_quota_query(provider_id: Option<&str>) -> oneshot::Receiver<Quota> {
     let (quota_tx, quota_rx) = oneshot::channel();
-    let api_key = api_key();
+    let provider = resolve_provider(provider_id);
+    let api_key = api_key_for(&provider);
     tokio::spawn(async move {
-        let _ = quota_tx.send(providers::active().quota(&api_key).await);
+        let _ = quota_tx.send(provider.quota(&api_key).await);
     });
     quota_rx
 }

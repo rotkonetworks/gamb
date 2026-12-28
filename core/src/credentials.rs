@@ -112,6 +112,60 @@ pub fn delete_api_key() -> Result<bool> {
     delete(SYSTEM_NAMESPACE, SYSTEM_KEY)
 }
 
+// ---- Per-provider API keys ---------------------------------------------
+// Each provider gets its own vault namespace (`provider/<id>`) so logging
+// into one provider never overwrites or leaks into another.
+
+/// Canonical vault namespace for a provider id (e.g. `provider/openrouter`).
+#[must_use]
+pub fn provider_namespace(provider_id: &str) -> String {
+    format!("provider/{}", provider_id.trim().to_ascii_lowercase())
+}
+
+/// API key saved for `provider_id`, falling back to the legacy
+/// `system/api_key` slot only for `sakana`.
+#[must_use]
+pub fn load_provider_api_key(provider_id: &str) -> Option<String> {
+    get(&provider_namespace(provider_id), SYSTEM_KEY).or_else(|| {
+        if provider_id.trim().eq_ignore_ascii_case("sakana") {
+            load_api_key()
+        } else {
+            None
+        }
+    })
+}
+
+/// Store an API key under `provider_id`'s isolated namespace.
+///
+/// For `sakana`, also updates the legacy `system/api_key` slot so existing
+/// callers keep working.
+///
+/// # Errors
+/// When the provider id is invalid or the store is not writable.
+pub fn store_provider_api_key(provider_id: &str, key: &str) -> Result<KeyStore> {
+    let store = set(&provider_namespace(provider_id), SYSTEM_KEY, key)?;
+    if provider_id.trim().eq_ignore_ascii_case("sakana") {
+        let _ = store_api_key(key)?;
+    }
+    Ok(store)
+}
+
+/// Remove the stored API key for `provider_id`. Returns whether one existed.
+///
+/// For `sakana`, also removes the legacy `system/api_key` slot.
+///
+/// # Errors
+/// When the provider id is invalid or the store cannot be updated.
+pub fn delete_provider_api_key(provider_id: &str) -> Result<bool> {
+    let removed_provider = delete(&provider_namespace(provider_id), SYSTEM_KEY)?;
+    let removed_legacy = if provider_id.trim().eq_ignore_ascii_case("sakana") {
+        delete_api_key()?
+    } else {
+        false
+    };
+    Ok(removed_provider || removed_legacy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +191,22 @@ mod tests {
         );
         // The only other split of that string puts '/' in the key — rejected.
         assert!(qualified("@example", "gws/oauth").is_err());
+    }
+
+    #[test]
+    fn provider_namespaces_are_normalized_and_isolated() {
+        let or_ns = provider_namespace("OpenRouter");
+        let ven_ns = provider_namespace(" venice ");
+        let ant_ns = provider_namespace("anthropic");
+        assert_eq!(or_ns, "provider/openrouter");
+        assert_eq!(ven_ns, "provider/venice");
+        assert_eq!(
+            qualified(&or_ns, SYSTEM_KEY).unwrap(),
+            "provider/openrouter/api_key"
+        );
+        assert_ne!(
+            qualified(&or_ns, SYSTEM_KEY).unwrap(),
+            qualified(&ant_ns, SYSTEM_KEY).unwrap()
+        );
     }
 }

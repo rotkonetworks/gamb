@@ -37,7 +37,7 @@ pub(super) const ROW: &str = "    ";
 pub(super) const FIND: &str = "Find  ";
 /// The selection marker: a fish pointing at the row, its head (`>`) on the
 /// right like an arrow.
-pub(super) const MARKER: &str = "><>";
+pub(super) const MARKER: &str = "·♞»";
 /// Columns a selection marker occupies, selected or not — margin, fish, gap.
 /// Every list's first content column starts here.
 pub(super) const MARKER_W: usize = 6;

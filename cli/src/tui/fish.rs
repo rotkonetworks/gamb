@@ -119,7 +119,7 @@ mod tests {
         assert_eq!(swim.pos, roam_bound(120), "reaches the far wall");
         let row = flat(&line(&swim, 120).spans);
         assert_eq!(
-            row.trim_end().len(),
+            unicode_width::UnicodeWidthStr::width(row.trim_end()),
             118,
             "two cells clear of the right edge"
         );
@@ -154,7 +154,11 @@ mod tests {
             // Painted at the narrow width before any tick has run.
             let row = flat(&line(&swim, 40).spans);
             assert!(row.contains(glyph::FISH), "the fish is on screen: {row:?}");
-            assert_eq!(row.trim_end().len(), 38, "inside the right margin");
+            assert_eq!(
+                unicode_width::UnicodeWidthStr::width(row.trim_end()),
+                38,
+                "inside the right margin"
+            );
             swim.tick(busy, roam_bound(40));
             assert!(swim.pos <= roam_bound(40));
         }

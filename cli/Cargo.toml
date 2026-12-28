@@ -1,6 +1,6 @@
 [package]
 name = "sakanacode"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Sakana Code CLI; highly extensible coding agent."
 license = "Apache-2.0"
@@ -38,7 +38,7 @@ path = "src/bin/glimmer-bench.rs"
 keychain = ["sakanacode-core/keychain"]
 
 [dependencies]
-sakanacode-core = { path = "../core", version = "0.2.1" }
+sakanacode-core = { path = "../core", version = "0.2.2" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-std", "io-util", "signal", "process"] }
 anyhow = "1"
 log = "0.4"

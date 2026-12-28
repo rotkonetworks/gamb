@@ -33,13 +33,27 @@ impl App {
         shown.rows((width as usize).saturating_sub(3).max(1))
     }
 
-    /// The slash palette's rows (none while it is closed, or while a history
-    /// search has the keys).
-    fn palette_lines(&self) -> Vec<Line<'static>> {
+    /// The slash palette's rows, windowed to `max_rows` around `self.palette_selected`
+    /// so tall palettes never overflow short terminals or push the transcript away.
+    fn palette_lines_capped(&self, max_rows: usize) -> Vec<Line<'static>> {
         if self.history_search.is_some() {
             return Vec::new();
         }
-        slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds)
+        let rows = slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds);
+        if rows.len() <= max_rows || max_rows == 0 {
+            return rows;
+        }
+        let sel = self.palette_selected.min(rows.len() - 1);
+        let start = sel
+            .saturating_sub(max_rows / 2)
+            .min(rows.len() - max_rows);
+        rows.into_iter().skip(start).take(max_rows).collect()
+    }
+
+    fn max_palette_rows(&self, height: u16, live_rows: usize) -> usize {
+        // Reserve 3 rows for composer rules + status line, 1 for composer text,
+        // and 2 rows of headroom so the last transcript line stays visible.
+        (height as usize).saturating_sub(live_rows + 6).max(1)
     }
 
     /// Rows the inline tail occupies at `width`: live region + palette +
@@ -54,8 +68,9 @@ impl App {
         if let Some(modal) = &self.modal {
             return live + modal.lines(width, height.saturating_sub(live)).len() as u16;
         }
+        let max_palette = self.max_palette_rows(height, live as usize);
         // Two composer rules and the status line.
-        let fixed = live + self.palette_lines().len() as u16 + 3;
+        let fixed = live + self.palette_lines_capped(max_palette).len() as u16 + 3;
         let text_rows = self.composer_rows(width).len().min(COMPOSER_MAX_ROWS) as u16;
         fixed + text_rows.min(height.saturating_sub(fixed)).max(1)
     }
@@ -80,7 +95,10 @@ impl App {
             Paragraph::new(lines).render(chunks[1], buf);
             return None;
         }
-        let palette = self.palette_lines();
+        let max_palette = area
+            .height
+            .saturating_sub(live.len() as u16 + 4) as usize;
+        let palette = self.palette_lines_capped(max_palette);
 
         let chunks = Layout::vertical([
             Constraint::Length(live.len() as u16),
@@ -544,7 +562,7 @@ mod tests {
         let flat = |l: &ratatui::text::Line| -> String {
             l.spans.iter().map(|s| s.content.clone()).collect()
         };
-        assert!(flat(&idle_lines[idle_lines.len() - 2]).contains("><>"));
+        assert!(flat(&idle_lines[idle_lines.len() - 2]).contains("·♞»"));
         assert!(flat(idle_lines.last().unwrap()).trim().is_empty());
         assert!(flat(busy_lines.last().unwrap()).contains("esc interrupt"));
 

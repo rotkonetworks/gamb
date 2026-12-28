@@ -12,10 +12,11 @@ use super::{App, Block};
 /// Needs an idle session: applying a pick respawns it (the client binds at
 /// spawn, like the policy), which would kill the running turn.
 pub(super) fn run(app: &mut App, _args: &str) {
-    app.modal = Some(Modal::new(Panel::Model(ModelPicker::new(
+    app.modal = Some(Modal::new(Panel::Model(ModelPicker::new_for_provider(
         &app.model,
         app.effort.as_deref(),
         app.known_models.as_deref(),
+        app.provider.as_deref(),
     ))));
 }
 
@@ -26,11 +27,12 @@ pub(super) fn effort(app: &mut App, args: &str) {
         app.modal = Some(Modal::new(Panel::Model(ModelPicker::for_effort(
             &app.model,
             app.effort.as_deref(),
+            app.provider.as_deref(),
         ))));
         return;
     }
     let level = args.to_ascii_lowercase();
-    let offered = model_catalog::reasoning_efforts(&app.model);
+    let offered = model_catalog::reasoning_efforts_for(app.provider.as_deref(), &app.model);
     if !offered.contains(&level) {
         app.note(format!(
             "· {} doesn't take reasoning effort {level} — try {}",
@@ -74,7 +76,11 @@ impl App {
         self.switch_model(model, effort);
         // Also the default for future runs; a save failure degrades to
         // this-run-only.
-        if let Err(e) = crate::prefs::save(&self.model, self.effort.as_deref()) {
+        if let Err(e) = crate::prefs::save_for_provider(
+            self.provider.as_deref(),
+            &self.model,
+            self.effort.as_deref(),
+        ) {
             self.commit(Block::Raw(format!(
                 "· The pick applies to this run only — saving the default failed: {e:#}"
             )));

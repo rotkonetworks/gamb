@@ -28,8 +28,8 @@ struct Palette {
 }
 
 const DARK: Palette = Palette {
-    brand: Color::Rgb(0xE1, 0x06, 0x00),
-    brand_soft: Color::Rgb(0xE0, 0x40, 0x40),
+    brand: Color::Rgb(0xE6, 0x00, 0x7A),
+    brand_soft: Color::Rgb(0xFF, 0x52, 0xA8),
     ink: Color::Rgb(0xF4, 0xF3, 0xEE),
     muted: Color::Rgb(0x9A, 0xA0, 0xAA),
     dim: Color::Rgb(0x6B, 0x72, 0x80),
@@ -44,7 +44,7 @@ const DARK: Palette = Palette {
 /// Brand red and the dim slate read on both backgrounds and are shared.
 const LIGHT: Palette = Palette {
     brand: DARK.brand,
-    brand_soft: Color::Rgb(0xC9, 0x30, 0x2C),
+    brand_soft: Color::Rgb(0xC2, 0x00, 0x66),
     ink: Color::Rgb(0x1B, 0x1C, 0x1F),
     muted: Color::Rgb(0x4A, 0x52, 0x61),
     dim: DARK.dim,
@@ -190,10 +190,12 @@ pub mod glyph {
     pub const DOT: &str = "·";
     /// User-message gutter bar.
     pub const GUTTER: &str = "▌";
-    /// Right-swimming school fish.
-    pub const FISH: &str = "><>";
-    /// Left-swimming lone fish.
-    pub const FISH_FREE: &str = "<><";
+    /// Right-moving knight glyph.
+    pub const FISH: &str = "·♞»";
+    /// Left-moving lone knight glyph.
+    pub const FISH_FREE: &str = "«♞·";
+    /// Banner board pawn piece.
+    pub const PAWN: &str = "·♟·";
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────
@@ -227,8 +229,8 @@ mod tests {
 
     #[test]
     fn brand_red_pinned_in_both_palettes() {
-        // The lone fish: #E10600.
-        assert_eq!(DARK.brand, Color::Rgb(0xE1, 0x06, 0x00));
+        // Rotko Magenta: #E6007A.
+        assert_eq!(DARK.brand, Color::Rgb(0xE6, 0x00, 0x7A));
         assert_eq!(LIGHT.brand, DARK.brand);
     }
 

@@ -238,6 +238,7 @@ pub async fn run_compaction(
     );
     let tokens_after = approx_history_tokens(&replacement);
 
+    let summary_for_memory = summary.clone();
     // If the record can't be persisted, apply_compaction leaves history intact —
     // bail rather than diverge on-disk (raw) from in-memory (compacted).
     if !session.apply_compaction(replacement, summary, reason, tokens_before, tokens_after) {
@@ -256,7 +257,33 @@ pub async fn run_compaction(
             tokens_after: u32::try_from(tokens_after).unwrap_or(u32::MAX),
         },
     );
+    consolidate_compaction_summary(&summary_for_memory).await;
     Ok(true)
+}
+
+async fn consolidate_compaction_summary(summary: &str) {
+    let client = match crate::plastic_memory::PlasticMemoryClient::from_env_or_global_config() {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(e) => {
+            log::warn!("plastic memory client config invalid: {e}");
+            return;
+        }
+    };
+    match client
+        .consolidate_notes(summary, &crate::plastic_memory::SleepRequest::default())
+        .await
+    {
+        Ok(Some(rep)) => log::info!(
+            "plastic memory consolidated {} episodes ({} banks, {} total facts, lambda={:.3})",
+            rep.consolidated,
+            rep.total_banks,
+            rep.total_facts,
+            rep.dual_lambda,
+        ),
+        Ok(None) => {}
+        Err(e) => log::warn!("plastic memory consolidation skipped after compaction: {e}"),
+    }
 }
 
 /// Start a compaction as its own cancellable task.

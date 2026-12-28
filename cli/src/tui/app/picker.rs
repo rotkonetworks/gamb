@@ -32,10 +32,9 @@ pub(super) fn effort_label(effort: Option<&str>) -> &str {
     effort.unwrap_or("none")
 }
 
-/// The effort rows for `model`: its own efforts, or one `None` row when it
-/// offers none.
-fn effort_rows(model: &str) -> Vec<Option<String>> {
-    let efforts = model_catalog::reasoning_efforts(model);
+/// The efforts rows for `model` under `provider_id`.
+fn effort_rows(provider_id: Option<&str>, model: &str) -> Vec<Option<String>> {
+    let efforts = model_catalog::reasoning_efforts_for(provider_id, model);
     if efforts.is_empty() {
         return vec![None];
     }
@@ -62,6 +61,7 @@ fn listed_models(
 /// The `/model` picker state: both lists with their selections.
 pub(super) struct ModelPicker {
     step: Step,
+    provider_id: Option<String>,
     models: Vec<String>,
     model_idx: usize,
     /// `None` only when the model offers no efforts (no `reasoning` field sent).
@@ -70,13 +70,23 @@ pub(super) struct ModelPicker {
 }
 
 impl ModelPicker {
-    /// A picker preselecting the live model and effort. An empty or absent
-    /// `known_models` falls back to the static pair plus the live model; a
-    /// discovered list that lacks the live model leaves it out.
+    /// A picker preselecting the live model and effort (no explicit provider).
+    #[cfg(test)]
     pub(super) fn new(
         current_model: &str,
         current_effort: Option<&str>,
         known_models: Option<&[String]>,
+    ) -> Self {
+        Self::new_for_provider(current_model, current_effort, known_models, None)
+    }
+
+    /// A picker scoped to `provider_id` so fallback models and efforts belong
+    /// to that provider rather than hard-coded Sakana defaults.
+    pub(super) fn new_for_provider(
+        current_model: &str,
+        current_effort: Option<&str>,
+        known_models: Option<&[String]>,
+        provider_id: Option<&str>,
     ) -> Self {
         let models = match known_models {
             Some(known) if !known.is_empty() => {
@@ -94,8 +104,16 @@ impl ModelPicker {
                 }
             }
             _ => {
-                let mut models: Vec<String> =
-                    FALLBACK_MODELS.iter().map(|m| (*m).to_string()).collect();
+                let mut models = Vec::new();
+                if let Some(id) = provider_id {
+                    if let Some(provider) = sakanacode_core::providers::by_id(id) {
+                        if let Some(def) = provider.default_model() {
+                            models.push(def.to_string());
+                        }
+                    }
+                } else {
+                    models.extend(FALLBACK_MODELS.iter().map(|m| (*m).to_string()));
+                }
                 if !models.iter().any(|m| m == current_model) {
                     models.insert(0, current_model.to_string());
                 }
@@ -104,7 +122,7 @@ impl ModelPicker {
         };
         let model_idx = models.iter().position(|m| m == current_model).unwrap_or(0);
 
-        let efforts = effort_rows(current_model);
+        let efforts = effort_rows(provider_id, current_model);
         let effort_idx = efforts
             .iter()
             .position(|e| e.as_deref() == current_effort)
@@ -112,6 +130,7 @@ impl ModelPicker {
 
         Self {
             step: Step::Model,
+            provider_id: provider_id.map(str::to_owned),
             models,
             model_idx,
             efforts,
@@ -120,10 +139,14 @@ impl ModelPicker {
     }
 
     /// A picker opened on the effort step for the live model, for `/effort`.
-    pub(super) fn for_effort(current_model: &str, current_effort: Option<&str>) -> Self {
+    pub(super) fn for_effort(
+        current_model: &str,
+        current_effort: Option<&str>,
+        provider_id: Option<&str>,
+    ) -> Self {
         Self {
             step: Step::Effort,
-            ..Self::new(current_model, current_effort, None)
+            ..Self::new_for_provider(current_model, current_effort, None, provider_id)
         }
     }
 
@@ -143,7 +166,7 @@ impl ModelPicker {
             Step::Model => {
                 // The picked model's efforts, keeping the selection if offered.
                 let selected = self.efforts[self.effort_idx].take();
-                self.efforts = effort_rows(&self.models[self.model_idx]);
+                self.efforts = effort_rows(self.provider_id.as_deref(), &self.models[self.model_idx]);
                 self.effort_idx = self
                     .efforts
                     .iter()
@@ -299,7 +322,7 @@ mod tests {
     #[test]
     fn for_effort_opens_on_the_live_models_efforts() {
         let offered = model_catalog::reasoning_efforts("fugu");
-        let mut picker = ModelPicker::for_effort("fugu", offered.last().map(String::as_str));
+        let mut picker = ModelPicker::for_effort("fugu", offered.last().map(String::as_str), None);
         assert_eq!(picker.title(), "Reasoning effort for fugu");
         assert_eq!(
             picker.selected(),

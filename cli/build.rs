@@ -17,7 +17,7 @@ fn main() {
         .or_else(|_| env::var("SAKANA_CODE_BUILD_UPDATER_BASE_URL"))
         .ok()
         .filter(|url| !url.is_empty())
-        .unwrap_or_else(|| "https://dl.code.sakana.ai/cli".into());
+        .unwrap_or_default();
     let licenses = third_party_licenses();
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
     fs::write(

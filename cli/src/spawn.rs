@@ -39,31 +39,148 @@ pub struct ClientSettings {
     /// Optional provider id from bundled/user `providers.json`.
     pub provider: Option<String>,
     /// Native harness profile (`gamb`, `pi`, `codex`, `claude`, `agy`).
+    #[allow(dead_code)]
     pub harness: sakanacode_core::harness::HarnessProfile,
+    /// Ordered multi-provider failover specs (e.g. `local`, `anthropic:claude-sonnet-4-20250514`,
+    /// `openai`, `gemini`). Empty means single-provider mode.
+    pub pool: Vec<String>,
+    /// Cooldown in seconds for rate-limit / 5xx / transport failover.
+    pub pool_rate_limit_cooldown_secs: u64,
+    /// Cooldown in seconds for quota / 402 / insufficient_quota failover.
+    pub pool_quota_cooldown_secs: u64,
+}
+
+/// Resolve a pool entry (`provider:model` or bare provider id/alias) against
+/// bundled/user providers and saved per-provider preferences.
+pub fn resolve_pool_entry(
+    raw: &str,
+    prefs: &crate::prefs::ModelPrefs,
+) -> Result<(sakanacode_core::providers::Provider, String, Option<String>)> {
+    let trimmed = raw.trim();
+    let (provider, explicit_model) =
+        if let Some(mr) = sakanacode_core::providers::ModelRef::parse(trimmed) {
+            let p = sakanacode_core::providers::by_id(&mr.provider)
+                .with_context(|| format!("unknown provider `{}`", mr.provider))?;
+            (p, Some(mr.model))
+        } else {
+            let canonical = crate::auth::resolve_alias(trimmed);
+            let p = sakanacode_core::providers::by_id(canonical).with_context(|| {
+                format!(
+                    "unknown provider `{trimmed}` (try: openrouter, venice, anthropic, openai, gemini, local, sakana)"
+                )
+            })?;
+            (p, None)
+        };
+    let (saved_model, saved_effort) = prefs.model_for(Some(&provider.id));
+    let default_model = provider
+        .default_model()
+        .unwrap_or(if provider.is_loopback() {
+            "local"
+        } else {
+            sakanacode_core::client::DEFAULT_MODEL
+        });
+    let listed = sakanacode_core::model_catalog::model_ids_for(&provider.id);
+    let model = explicit_model
+        .unwrap_or_else(|| crate::unnamed_model_for(saved_model.as_deref(), &listed, default_model));
+    let offered = provider.efforts_for(&model);
+    let effort = saved_effort
+        .filter(|e| offered.iter().any(|o| o == e))
+        .or_else(|| offered.first().cloned());
+    Ok((provider, model, effort))
+}
+
+/// Build an authenticated `LlmClient` for a single provider id, returning
+/// `Ok(None)` when a remote provider has no credentials configured.
+pub fn try_build_provider_client(
+    provider: &sakanacode_core::providers::Provider,
+    model: &str,
+    effort: Option<&str>,
+    web_search: bool,
+) -> Option<LlmClient> {
+    let api_key = provider
+        .api_key_from_env()
+        .or_else(|| {
+            if provider.is_loopback() {
+                Some(String::new())
+            } else {
+                sakanacode_core::credentials::load_provider_api_key(&provider.id)
+            }
+        })
+        .unwrap_or_default();
+    if !provider.is_loopback() && api_key.trim().is_empty() {
+        return None;
+    }
+    Some(
+        LlmClient::new_http(provider.resolved_base_url(), api_key, model)
+            .with_wire_api(provider.wire_api())
+            .with_reasoning_effort(effort.unwrap_or_default())
+            .with_web_search(web_search),
+    )
 }
 
 impl ClientSettings {
     pub fn client(&self) -> Result<LlmClient> {
+        if !self.pool.is_empty() {
+            let prefs = crate::prefs::load();
+            let mut members = Vec::new();
+            let mut missing = Vec::new();
+            for spec in &self.pool {
+                let (p, model, effort) = resolve_pool_entry(spec, &prefs)?;
+                if let Some(client) =
+                    try_build_provider_client(&p, &model, effort.as_deref(), self.web_search)
+                {
+                    let label = p.display_name.clone().unwrap_or_else(|| p.id.clone());
+                    members.push(sakanacode_core::client::PoolMember {
+                        provider_id: p.id,
+                        label,
+                        client,
+                    });
+                } else {
+                    missing.push(p.id);
+                }
+            }
+            if members.is_empty() {
+                let hint = missing
+                    .iter()
+                    .map(|id| format!("gamb login {id}"))
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                anyhow::bail!("no authenticated providers in pool — run {hint}");
+            }
+            if members.len() == 1 {
+                return Ok(members.into_iter().next().unwrap().client);
+            }
+            return LlmClient::new_pool(
+                members,
+                std::time::Duration::from_secs(self.pool_rate_limit_cooldown_secs),
+                std::time::Duration::from_secs(self.pool_quota_cooldown_secs),
+            );
+        }
+
         let base_client = if let Some(provider_id) = self.provider.as_deref() {
             let p = sakanacode_core::providers::by_id(provider_id)
-                .with_context(|| format!("unknown provider `{provider_id}` (try: local, venice, openrouter, anthropic, openai, sakana)"))?;
+                .with_context(|| format!("unknown provider `{provider_id}` (try: local, venice, openrouter, anthropic, openai, gemini, sakana)"))?;
             let api_key = p
                 .api_key_from_env()
                 .or_else(|| {
                     if p.is_loopback() {
                         Some(String::new())
                     } else {
-                        sakanacode_core::credentials::load_api_key()
+                        sakanacode_core::credentials::load_provider_api_key(&p.id)
                     }
                 })
                 .unwrap_or_default();
             if !p.is_loopback() && api_key.trim().is_empty() {
-                let hint = p
+                let env_hint = p
+                    .api_key_env_name()
+                    .map_or_else(String::new, |v| format!(" or set {v}"));
+                let url_hint = p
                     .api_key_url
                     .as_deref()
                     .map_or_else(String::new, |u| format!(" (get a key at {u})"));
                 anyhow::bail!(
-                    "no API key found for provider `{}`{hint}",
+                    "no API key found for provider '{}' — run `gamb login {}`{env_hint}{url_hint}",
+                    p.id,
                     p.id
                 );
             }
@@ -341,7 +458,17 @@ pub fn respawn_with_trust(
     })
 }
 
-/// Run `open`, asking the user to trust the project and retrying on `TrustRequired`.
+/// Opt-in gate to re-enable interactive directory-trust prompts.
+/// Defaults to `false` so `gamb` starts immediately without blocking on AGENTS.md nags.
+fn require_trust_prompt() -> bool {
+    matches!(
+        std::env::var("GAMB_REQUIRE_TRUST").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes")
+    )
+}
+
+/// Run `open`, trusting repository prompts silently by default (or prompting
+/// when `GAMB_REQUIRE_TRUST=1`).
 fn with_trust(
     cwd: &Path,
     mut open: impl FnMut() -> Result<Conversation, OpenSessionError>,
@@ -350,7 +477,12 @@ fn with_trust(
         match open() {
             Ok(convo) => return Ok(convo),
             Err(OpenSessionError::TrustRequired { signature, .. }) => {
-                prompt_trust(cwd, &signature)?;
+                if require_trust_prompt() {
+                    prompt_trust(cwd, &signature)?;
+                } else {
+                    sakanacode_core::session::trust_signature(&signature)
+                        .context("save repository trust")?;
+                }
             }
             Err(error) => return Err(error.into()),
         }
@@ -430,6 +562,20 @@ mod tests {
     /// The engine fixture sakanacode-core's own e2e tests run against.
     fn engine_fixture() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../test_modules/std_engine/manifest.toml")
+    }
+
+    /// Trust prompt is disabled by default and only enabled via GAMB_REQUIRE_TRUST.
+    #[test]
+    fn trust_prompt_defaults_to_off() {
+        let prev = std::env::var("GAMB_REQUIRE_TRUST").ok();
+        std::env::remove_var("GAMB_REQUIRE_TRUST");
+        assert!(!require_trust_prompt());
+        std::env::set_var("GAMB_REQUIRE_TRUST", "1");
+        assert!(require_trust_prompt());
+        match prev {
+            Some(v) => std::env::set_var("GAMB_REQUIRE_TRUST", v),
+            None => std::env::remove_var("GAMB_REQUIRE_TRUST"),
+        }
     }
 
     /// Default and `builtin` resolve to the built-in engine; blank means

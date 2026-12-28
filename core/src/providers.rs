@@ -164,6 +164,9 @@ pub struct Provider {
     /// Method for querying the user's quota.
     #[serde(default)]
     quota: QuotaMethod,
+    /// Optional default model id for this provider when none is configured.
+    #[serde(default)]
+    pub default_model: Option<String>,
     /// Optional human-friendly display name.
     #[serde(default)]
     pub display_name: Option<String>,
@@ -176,6 +179,11 @@ pub struct Provider {
 }
 
 impl Provider {
+    /// Default model id configured for this provider, if any.
+    pub fn default_model(&self) -> Option<&str> {
+        self.default_model.as_deref()
+    }
+
     /// The efforts `model_id` accepts: its own list, else the provider's.
     pub fn efforts_for(&self, model_id: &str) -> Cow<'_, [String]> {
         self.model_override
@@ -388,6 +396,12 @@ impl Provider {
     }
 
     /// Return API key from the environment variable, if configured.
+    /// Configured environment variable name for this provider's API key.
+    #[must_use]
+    pub fn api_key_env_name(&self) -> Option<&str> {
+        self.env_keys.api_key.as_deref()
+    }
+
     pub fn api_key_from_env(&self) -> Option<String> {
         self.env_keys.api_key.as_ref().and_then(|k| env_var(k))
     }
@@ -425,15 +439,108 @@ pub enum ModelRole {
     Title,
 }
 
+/// Resolve common shorthand aliases to canonical provider ids.
+pub fn resolve_provider_alias(raw: &str) -> &str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "or" => "openrouter",
+        "claude" => "anthropic",
+        "gpt" | "codex" => "openai",
+        "google" | "google-ai" => "gemini",
+        "venice.ai" => "venice",
+        _ => raw.trim(),
+    }
+}
+
+/// Qualified `provider:model` reference (uses `:` so OpenRouter slugs such as
+/// `openrouter:anthropic/claude-sonnet-4` parse unambiguously).
+#[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize)]
+pub struct ModelRef {
+    pub provider: String,
+    pub model: String,
+}
+
+impl ModelRef {
+    /// Parse a `provider:model` string, resolving provider aliases and verifying
+    /// that the prefix names a known provider.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let (raw_provider, raw_model) = raw.trim().split_once(':')?;
+        let model = raw_model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        let canonical = resolve_provider_alias(raw_provider);
+        let provider = by_id(canonical)?;
+        Some(Self {
+            provider: provider.id,
+            model: model.to_owned(),
+        })
+    }
+}
+
+impl std::fmt::Display for ModelRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.provider, self.model)
+    }
+}
+
 /// Optional per-role override pointing at a specific provider/model.
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize)]
 pub struct RoleRoute {
+    /// Optional provider id from `providers.json` (preferred over raw `base_url`).
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
     pub base_url: String,
     pub model: String,
     #[serde(default)]
     pub api_key_env: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+}
+
+impl RoleRoute {
+    /// Resolve `(base_url, api_key, wire_api)` using `provider` when set, else
+    /// falling back to the explicit `base_url` + `api_key_env` fields.
+    pub fn resolved_endpoint(&self) -> anyhow::Result<(String, String, crate::client::http::WireApi)> {
+        if let Some(raw_provider) = self.provider.as_deref() {
+            let canonical = resolve_provider_alias(raw_provider);
+            let p = by_id(canonical)
+                .with_context(|| format!("unknown provider `{raw_provider}` in role route"))?;
+            let api_key = self
+                .api_key_env
+                .as_deref()
+                .and_then(env_var)
+                .or_else(|| p.api_key_from_env())
+                .or_else(|| crate::credentials::load_provider_api_key(&p.id))
+                .or_else(|| p.is_loopback().then(|| "local".to_owned()))
+                .unwrap_or_default();
+            let base_url = if self.base_url.trim().is_empty() {
+                p.resolved_base_url()
+            } else {
+                self.base_url.clone()
+            };
+            return Ok((base_url, api_key, p.wire_api()));
+        }
+        let base_url = self.base_url.trim().to_owned();
+        if base_url.is_empty() {
+            anyhow::bail!("role route must specify either `provider` or `base_url`");
+        }
+        let api_key = self
+            .api_key_env
+            .as_deref()
+            .and_then(env_var)
+            .unwrap_or_default();
+        let lower = base_url.to_ascii_lowercase();
+        let wire_api = if lower.starts_with("http://127.0.0.1")
+            || lower.starts_with("http://localhost")
+            || lower.starts_with("http://[::1]")
+        {
+            crate::client::http::WireApi::ChatCompletions
+        } else {
+            crate::client::http::WireApi::Responses
+        };
+        Ok((base_url, api_key, wire_api))
+    }
 }
 
 /// Client-side per-role model router (zero server-side router dependency).
@@ -603,7 +710,11 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn provider_for(server: &MockServer) -> Provider {
-        let mut provider = parse_first_provider(BUNDLED_FILE).unwrap();
+        let mut provider = parse_all_providers(BUNDLED_FILE)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "sakana")
+            .unwrap();
         provider.base_url = server.uri();
         provider
     }
@@ -632,6 +743,7 @@ mod tests {
             "OPENROUTER_API_KEY",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
         ] {
             assert!(
                 bundled_envs.iter().any(|k| k == expected),
@@ -972,12 +1084,14 @@ mod tests {
     #[test]
     fn role_router_falls_back_to_main() {
         let main = RoleRoute {
+            provider: None,
             base_url: "http://127.0.0.1:8080/v1".into(),
             model: "qwen3-coder-30b".into(),
             api_key_env: None,
             reasoning_effort: None,
         };
         let worker = RoleRoute {
+            provider: None,
             base_url: "http://127.0.0.1:8081/v1".into(),
             model: "qwen3-7b".into(),
             api_key_env: None,
@@ -997,7 +1111,7 @@ mod tests {
     fn bundled_providers_include_major_labs_and_privacy_endpoints() {
         let all = parse_all_providers(BUNDLED_FILE).unwrap();
         let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
-        for want in ["local", "venice", "openrouter", "anthropic", "openai", "sakana"] {
+        for want in ["local", "venice", "openrouter", "anthropic", "openai", "gemini", "sakana"] {
             assert!(ids.contains(&want), "missing provider {want}");
         }
         let ant = all.iter().find(|p| p.id == "anthropic").unwrap();
@@ -1007,5 +1121,77 @@ mod tests {
         let or = all.iter().find(|p| p.id == "openrouter").unwrap();
         assert_eq!(or.openrouter_console_url(), Some("https://openrouter.ai"));
         assert_eq!(or.topup_url.as_deref(), Some("https://openrouter.ai/credits"));
+        assert_eq!(or.default_model(), Some("anthropic/claude-sonnet-4"));
+        let ven = all.iter().find(|p| p.id == "venice").unwrap();
+        assert_eq!(ven.default_model(), Some("llama-3.3-70b"));
+        assert_eq!(ant.default_model(), Some("claude-sonnet-4-20250514"));
+        let oai = all.iter().find(|p| p.id == "openai").unwrap();
+        assert_eq!(oai.default_model(), Some("gpt-4.1"));
+        let gem = all.iter().find(|p| p.id == "gemini").unwrap();
+        assert_eq!(gem.wire_api(), crate::client::http::WireApi::ChatCompletions);
+        assert_eq!(gem.default_model(), Some("gemini-2.5-pro"));
+        let local = all.iter().find(|p| p.id == "local").unwrap();
+        assert_eq!(local.default_model(), None);
+        let sak = all.iter().find(|p| p.id == "sakana").unwrap();
+        assert_eq!(sak.default_model(), Some("fugu-max"));
+    }
+
+    #[test]
+    fn model_ref_parses_provider_colon_model_and_aliases() {
+        assert_eq!(
+            ModelRef::parse("openrouter:anthropic/claude-sonnet-4"),
+            Some(ModelRef {
+                provider: "openrouter".into(),
+                model: "anthropic/claude-sonnet-4".into(),
+            })
+        );
+        assert_eq!(
+            ModelRef::parse("claude:claude-sonnet-4-20250514"),
+            Some(ModelRef {
+                provider: "anthropic".into(),
+                model: "claude-sonnet-4-20250514".into(),
+            })
+        );
+        assert_eq!(
+            ModelRef::parse("google:gemini-2.5-pro"),
+            Some(ModelRef {
+                provider: "gemini".into(),
+                model: "gemini-2.5-pro".into(),
+            })
+        );
+        assert_eq!(
+            ModelRef::parse("local:qwen3-coder-30b").unwrap().to_string(),
+            "local:qwen3-coder-30b"
+        );
+        // OpenRouter org/model slugs must NOT be treated as provider prefixes.
+        assert_eq!(ModelRef::parse("anthropic/claude-sonnet-4"), None);
+        assert_eq!(ModelRef::parse("unknown:model"), None);
+        assert_eq!(ModelRef::parse("gemini:  "), None);
+    }
+
+    #[test]
+    fn role_route_resolves_by_provider_or_base_url() {
+        let by_prov = RoleRoute {
+            provider: Some("google".into()),
+            base_url: String::new(),
+            model: "gemini-2.5-flash".into(),
+            api_key_env: None,
+            reasoning_effort: None,
+        };
+        let (url, _, wire) = by_prov.resolved_endpoint().unwrap();
+        assert!(url.contains("generativelanguage.googleapis.com"), "{url}");
+        assert_eq!(wire, crate::client::http::WireApi::ChatCompletions);
+
+        let local_route = RoleRoute {
+            provider: None,
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "qwen3-8b".into(),
+            api_key_env: None,
+            reasoning_effort: None,
+        };
+        let (url, key, wire) = local_route.resolved_endpoint().unwrap();
+        assert_eq!(url, "http://127.0.0.1:8080/v1");
+        assert_eq!(key, "");
+        assert_eq!(wire, crate::client::http::WireApi::ChatCompletions);
     }
 }

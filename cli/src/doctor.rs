@@ -22,7 +22,19 @@ pub async fn run(
     client: &ClientSettings,
     engine: Option<&str>,
 ) -> Result<()> {
-    let base = providers::active().resolved_base_url();
+    let active_provider = client
+        .provider
+        .as_deref()
+        .and_then(providers::by_id)
+        .unwrap_or_else(|| providers::active().clone());
+    let generic_base = if client.provider.is_none() {
+        sakanacode_core::constants::envkey::var_fallback("GAMB_BASE_URL", "SAKANA_BASE_URL")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+    let base = generic_base.unwrap_or_else(|| active_provider.resolved_base_url());
     let ClientSettings {
         model,
         effort,
@@ -30,10 +42,46 @@ pub async fn run(
         ..
     } = client;
 
-    // Mirror `Client::from_env`'s key resolution: GAMB_API_KEY first, then the
-    // key stored by `login`.
-    let has_env_key = providers::active().api_key_from_env().is_some();
-    let has_key = has_env_key || sakanacode_core::credentials::load_api_key().is_some();
+    // Mirror `Client::from_env`'s key resolution: env first, then provider
+    // vault slot, then legacy system key.
+    let generic_env_key = if client.provider.is_none() {
+        sakanacode_core::constants::envkey::var_fallback("GAMB_API_KEY", "SAKANA_API_KEY")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+    let has_env_key = active_provider.api_key_from_env().is_some() || generic_env_key.is_some();
+    let pool_summary: Vec<(String, bool)> = if !client.pool.is_empty() {
+        let prefs = crate::prefs::load();
+        client
+            .pool
+            .iter()
+            .map(|spec| match spawn::resolve_pool_entry(spec, &prefs) {
+                Ok((p, model, _)) => {
+                    let ready = p.is_loopback()
+                        || p.api_key_from_env().is_some()
+                        || sakanacode_core::credentials::load_provider_api_key(&p.id).is_some();
+                    (
+                        format!(
+                            "{}:{model}[{}]",
+                            p.id,
+                            if ready { "ready" } else { "no-key" }
+                        ),
+                        ready,
+                    )
+                }
+                Err(_) => (format!("{spec}[invalid]"), false),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let pool_ready = pool_summary.iter().any(|(_, ready)| *ready);
+    let has_key = has_env_key
+        || pool_ready
+        || sakanacode_core::credentials::load_provider_api_key(&active_provider.id).is_some()
+        || (client.provider.is_none() && sakanacode_core::credentials::load_api_key().is_some());
     let in_git = cwd.ancestors().any(|p| p.join(".git").exists());
 
     // Stop writing after the first error, but finish the preflight checks
@@ -51,6 +99,22 @@ pub async fn run(
     report!("  version    {}", crate::update::VERSION);
     report!("  install    {}", crate::update::describe());
     report!("  cwd        {}", cwd.display());
+    report!(
+        "  provider   {} ({})",
+        active_provider.id,
+        active_provider
+            .display_name
+            .as_deref()
+            .unwrap_or(&active_provider.id)
+    );
+    if !pool_summary.is_empty() {
+        let joined = pool_summary
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" → ");
+        report!("  pool       {joined}");
+    }
     report!("  base url   {base}");
     report!("  model      {model}");
     report!("  effort     {}", effort.as_deref().unwrap_or("none"));
@@ -63,12 +127,29 @@ pub async fn run(
             } else {
                 "found (login)"
             }
-        } else if providers::active().is_loopback() {
+        } else if active_provider.is_loopback() {
             "not required (local)"
         } else {
             "MISSING — run `gamb login`"
         }
     );
+    let remote_statuses: Vec<String> = providers::all()
+        .into_iter()
+        .filter(|p| !p.is_loopback())
+        .map(|p| {
+            let state = if p.api_key_from_env().is_some() {
+                "env"
+            } else if sakanacode_core::credentials::load_provider_api_key(&p.id).is_some() {
+                "vault"
+            } else {
+                "unset"
+            };
+            format!("{}:{state}", p.id)
+        })
+        .collect();
+    if !remote_statuses.is_empty() {
+        report!("  providers  {}", remote_statuses.join(" "));
+    }
     // The same resolution a run performs, so doctor gates on it too.
     let engine_check = spawn::resolve_engine(engine, cwd);
     match &engine_check {
@@ -174,7 +255,10 @@ pub async fn run(
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => (),
         result => result?,
     }
-    anyhow::ensure!(has_key, "no API key configured (run `gamb login`)");
+    anyhow::ensure!(
+        has_key || active_provider.is_loopback(),
+        "no API key configured (run `gamb login`)"
+    );
     engine_check.map(drop)
 }
 

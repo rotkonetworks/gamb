@@ -1,9 +1,115 @@
 {
   "providers": [
     {
+      "id": "openrouter",
+      "display_name": "OpenRouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "wire_api": "chat_completions",
+      "default_model": "anthropic/claude-sonnet-4",
+      "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+      "env_keys": {
+        "base_url": "OPENROUTER_BASE_URL",
+        "api_key": "OPENROUTER_API_KEY"
+      },
+      "api_key_url": "https://openrouter.ai/keys",
+      "topup_url": "https://openrouter.ai/credits",
+      "model_list": {
+        "method": "models_api"
+      },
+      "login": {
+        "method": "open_router_pkce",
+        "console_url": "https://openrouter.ai"
+      },
+      "quota": {
+        "method": "open_router"
+      }
+    },
+    {
+      "id": "venice",
+      "display_name": "Venice AI",
+      "base_url": "https://api.venice.ai/api/v1",
+      "wire_api": "chat_completions",
+      "default_model": "llama-3.3-70b",
+      "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+      "env_keys": {
+        "base_url": "VENICE_BASE_URL",
+        "api_key": "VENICE_API_KEY"
+      },
+      "api_key_url": "https://venice.ai/settings/api",
+      "topup_url": "https://venice.ai/settings/api",
+      "model_list": {
+        "method": "models_api"
+      }
+    },
+    {
+      "id": "anthropic",
+      "display_name": "Anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "wire_api": "anthropic_messages",
+      "default_model": "claude-sonnet-4-20250514",
+      "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+      "env_keys": {
+        "base_url": "ANTHROPIC_BASE_URL",
+        "api_key": "ANTHROPIC_API_KEY"
+      },
+      "api_key_url": "https://console.anthropic.com/settings/keys",
+      "topup_url": "https://console.anthropic.com/settings/billing",
+      "model_list": {
+        "method": "models_api"
+      }
+    },
+    {
+      "id": "openai",
+      "display_name": "OpenAI",
+      "base_url": "https://api.openai.com/v1",
+      "wire_api": "responses",
+      "default_model": "gpt-4.1",
+      "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+      "env_keys": {
+        "base_url": "OPENAI_BASE_URL",
+        "api_key": "OPENAI_API_KEY"
+      },
+      "api_key_url": "https://platform.openai.com/api-keys",
+      "topup_url": "https://platform.openai.com/settings/organization/billing",
+      "model_list": {
+        "method": "models_api"
+      }
+    },
+    {
+      "id": "gemini",
+      "display_name": "Google Gemini",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "wire_api": "chat_completions",
+      "default_model": "gemini-2.5-pro",
+      "reasoning_efforts": ["low", "medium", "high"],
+      "env_keys": {
+        "base_url": "GEMINI_BASE_URL",
+        "api_key": "GEMINI_API_KEY"
+      },
+      "api_key_url": "https://aistudio.google.com/apikey",
+      "topup_url": "https://aistudio.google.com/billing",
+      "model_list": {
+        "method": "models_api"
+      }
+    },
+    {
+      "id": "local",
+      "display_name": "Local RX 9070 XT",
+      "base_url": "http://127.0.0.1:8096/v1",
+      "wire_api": "chat_completions",
+      "reasoning_efforts": ["low", "medium", "high", "xhigh"],
+      "env_keys": {
+        "base_url": "GAMB_LOCAL_BASE_URL"
+      },
+      "model_list": {
+        "method": "models_api"
+      }
+    },
+    {
       "id": "sakana",
       "display_name": "sakana.ai",
       "base_url": "https://api.sakana.ai/v1",
+      "default_model": "fugu-max",
       "reasoning_efforts": ["high", "xhigh"],
       "env_keys": {
         "base_url": "GAMB_BASE_URL",
@@ -39,90 +145,6 @@
       },
       "quota": {
         "method": "sakana"
-      }
-    },
-    {
-      "id": "local",
-      "display_name": "Local RX 9070 XT",
-      "base_url": "http://127.0.0.1:8096/v1",
-      "wire_api": "chat_completions",
-      "reasoning_efforts": ["low", "medium", "high", "xhigh"],
-      "env_keys": {
-        "base_url": "GAMB_LOCAL_BASE_URL"
-      },
-      "model_list": {
-        "method": "models_api"
-      }
-    },
-    {
-      "id": "venice",
-      "display_name": "Venice AI",
-      "base_url": "https://api.venice.ai/api/v1",
-      "wire_api": "chat_completions",
-      "reasoning_efforts": ["low", "medium", "high", "xhigh"],
-      "env_keys": {
-        "base_url": "VENICE_BASE_URL",
-        "api_key": "VENICE_API_KEY"
-      },
-      "api_key_url": "https://venice.ai/settings/api",
-      "topup_url": "https://venice.ai/settings/api",
-      "model_list": {
-        "method": "models_api"
-      }
-    },
-    {
-      "id": "openrouter",
-      "display_name": "OpenRouter",
-      "base_url": "https://openrouter.ai/api/v1",
-      "wire_api": "chat_completions",
-      "reasoning_efforts": ["low", "medium", "high", "xhigh"],
-      "env_keys": {
-        "base_url": "OPENROUTER_BASE_URL",
-        "api_key": "OPENROUTER_API_KEY"
-      },
-      "api_key_url": "https://openrouter.ai/keys",
-      "topup_url": "https://openrouter.ai/credits",
-      "model_list": {
-        "method": "models_api"
-      },
-      "login": {
-        "method": "open_router_pkce",
-        "console_url": "https://openrouter.ai"
-      },
-      "quota": {
-        "method": "open_router"
-      }
-    },
-    {
-      "id": "anthropic",
-      "display_name": "Anthropic",
-      "base_url": "https://api.anthropic.com/v1",
-      "wire_api": "anthropic_messages",
-      "reasoning_efforts": ["low", "medium", "high", "xhigh"],
-      "env_keys": {
-        "base_url": "ANTHROPIC_BASE_URL",
-        "api_key": "ANTHROPIC_API_KEY"
-      },
-      "api_key_url": "https://console.anthropic.com/settings/keys",
-      "topup_url": "https://console.anthropic.com/settings/billing",
-      "model_list": {
-        "method": "models_api"
-      }
-    },
-    {
-      "id": "openai",
-      "display_name": "OpenAI",
-      "base_url": "https://api.openai.com/v1",
-      "wire_api": "responses",
-      "reasoning_efforts": ["low", "medium", "high", "xhigh"],
-      "env_keys": {
-        "base_url": "OPENAI_BASE_URL",
-        "api_key": "OPENAI_API_KEY"
-      },
-      "api_key_url": "https://platform.openai.com/api-keys",
-      "topup_url": "https://platform.openai.com/settings/organization/billing",
-      "model_list": {
-        "method": "models_api"
       }
     }
   ]

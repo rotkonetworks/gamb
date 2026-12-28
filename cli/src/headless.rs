@@ -109,6 +109,7 @@ async fn run_inner(
         builder: engine,
         label: engine_label,
     } = spawn::resolve_engine(engine.as_deref(), &cwd)?;
+    let provider_id = client.provider.clone();
     let model = client.model.clone();
     let client = client
         .client()?
@@ -119,7 +120,7 @@ async fn run_inner(
         ))
         .with_retry();
     // Only for the model catalog; no picker reads the answer.
-    drop(crate::tui::spawn_model_discovery());
+    drop(crate::tui::spawn_model_discovery(provider_id.as_deref()));
     // The permission mode binds as the session policy at spawn — the same
     // seam the TUI and the GUI use.
     let mut convo = spawn::spawn(

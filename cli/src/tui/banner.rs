@@ -60,7 +60,7 @@ pub fn wordmark(version: Option<&str>) -> Line<'static> {
 /// The one-line tagline under the onboarding wordmark.
 pub fn tagline() -> Line<'static> {
     Line::from(Span::styled(
-        "  The intelligence of a school, in your terminal".to_string(),
+        "  Your opening move, in the terminal".to_string(),
         Style::default().fg(theme::muted()),
     ))
 }
@@ -82,7 +82,7 @@ fn school_row(indent: usize, fish: usize, gap: usize, red: Option<usize>) -> Vec
                     .add_modifier(Modifier::BOLD),
             )
         } else {
-            Span::styled(glyph::FISH.to_string(), school)
+            Span::styled(glyph::PAWN.to_string(), school)
         });
     }
     spans
@@ -296,31 +296,33 @@ mod tests {
         assert_eq!(out.len(), 6);
         assert_eq!(
             out[1],
-            "  ><>  ><>  ><>         │  Recent sessions  ·  /resume"
+            "  ·♟·  ·♟·  ·♟·         │  Recent sessions  ·  /resume"
         );
-        assert!(out[2].starts_with("    ><>  <><  ><>       │  fix the resize ghost fish"));
+        assert!(out[2].starts_with("    ·♟·  «♞·  ·♟·       │  fix the resize ghost fish"));
         assert!(out[2].ends_with("2h ago"));
         assert!(out[4].starts_with("  gamb                  │  relay door pairing"));
         assert!(out[5].starts_with("  v0.1.0-nightly.61.1   │  check readme again"));
         // One rule column, top to bottom.
-        let rule = out[1].find('│').unwrap();
-        assert!(out[1..].iter().all(|l| l.find('│') == Some(rule)));
+        let rule_col = |l: &str| l.split('│').next().map(UnicodeWidthStr::width);
+        let rule = rule_col(&out[1]).unwrap();
+        assert!(out[1..].iter().all(|l| rule_col(l) == Some(rule)));
     }
 
     #[test]
     fn one_red_fish_swims_against_the_school() {
         let out = render(80, None, &[]);
-        assert_eq!(text(&out).matches("<><").count(), 1);
-        let red = out
+        assert_eq!(text(&out).matches("«♞·").count(), 1);
+        let accent = out
             .iter()
             .flat_map(|l| l.spans.iter())
-            .find(|s| s.content == "<><")
-            .expect("the red fish");
-        assert_eq!(red.style.fg, Some(theme::brand()));
-        // Inside the school, not trailing it.
+            .find(|s| s.content == "«♞·")
+            .expect("the lone knight");
+        assert_eq!(accent.style.fg, Some(theme::brand()));
+        // Inside the pawns, not trailing them.
         let row = plain(&out[2]);
-        let at = row.find("<><").unwrap();
-        assert!(row[..at].contains("><>") && row[at + 3..].contains("><>"));
+        let at = row.find("«♞·").unwrap();
+        let after = at + "«♞·".len();
+        assert!(row[..at].contains("·♟·") && row[after..].contains("·♟·"));
     }
 
     #[test]
@@ -348,20 +350,20 @@ mod tests {
         let out = rows(54, Some(NIGHTLY), &recent());
         assert_eq!(
             out[1],
-            "  ><> ><> ><> <><   gamb  v0.1.0-nightly.61.1"
+            "  ·♟· ·♟· ·♟· «♞·   gamb  v0.1.0-nightly.61.1"
         );
         assert_eq!(out[2], "");
         assert!(out[3].starts_with("  Recent sessions"));
         assert!(!out.concat().contains('│'));
 
         let out = rows(44, Some(NIGHTLY), &recent());
-        assert_eq!(out[1], "  ><> ><> ><> <><   gamb");
+        assert_eq!(out[1], "  ·♟· ·♟· ·♟· «♞·   gamb");
         assert_eq!(out[2], "  v0.1.0-nightly.61.1");
         assert!(out[5].starts_with("  fix the resize ghost fish") && out[5].ends_with("2h ago"));
 
         assert_eq!(
             rows(17, Some("0.1.0"), &[])[1..3],
-            ["  <><  gamb", "  v0.1.0"]
+            ["  «♞·  gamb", "  v0.1.0"]
         );
     }
 
@@ -381,7 +383,8 @@ mod tests {
             out[5].starts_with("  v10.20.30-nightly.1234.56 │  "),
             "{out:?}"
         );
-        let rule = out[1].find('│').unwrap();
-        assert!(out[1..].iter().all(|l| l.find('│') == Some(rule)));
+        let rule_col = |l: &str| l.split('│').next().map(UnicodeWidthStr::width);
+        let rule = rule_col(&out[1]).unwrap();
+        assert!(out[1..].iter().all(|l| rule_col(l) == Some(rule)));
     }
 }

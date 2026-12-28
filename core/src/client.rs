@@ -14,6 +14,7 @@ pub(crate) mod http;
 pub(crate) mod message;
 #[cfg(test)]
 pub(crate) mod mock;
+pub mod pool;
 pub(crate) mod protocol;
 pub(crate) mod retryable;
 pub(crate) mod sse_handler;
@@ -25,6 +26,7 @@ use protocol::ToolSpec;
 pub use crate::constants::llm_api::DEFAULT_MODEL;
 pub use error::LlmError;
 pub use http::{Client as HttpClient, RequestOptions, WireApi};
+pub use pool::{PoolMember, PoolMemberStatus, ProviderPool};
 
 // TODO: significant overlap with `BoxFuture` in tools/tooldefs.rs, consider merging.
 pub type LlmStreamOutput<'a, T> =
@@ -39,6 +41,7 @@ pub enum LlmClient {
     Null,
     Http(HttpClient),
     Retryable(retryable::Retryable),
+    Pool(pool::ProviderPool),
     #[cfg(test)]
     Mock(mock::FlakyMockClient),
 }
@@ -83,6 +86,37 @@ impl LlmClient {
         Self::Null
     }
 
+    /// Construct a multi-provider failover pool client.
+    ///
+    /// # Errors
+    /// Returns an error if `members` is empty.
+    pub fn new_pool(
+        members: Vec<PoolMember>,
+        rate_limit_cooldown: Duration,
+        quota_cooldown: Duration,
+    ) -> anyhow::Result<Self> {
+        Ok(Self::Pool(ProviderPool::new(
+            members,
+            rate_limit_cooldown,
+            quota_cooldown,
+        )?))
+    }
+
+    /// Whether this client is a multi-provider [`ProviderPool`].
+    pub fn is_pool(&self) -> bool {
+        matches!(self, Self::Pool(_))
+    }
+
+    /// Snapshot live health/cooldown state when this client is a pool.
+    pub fn pool_status(&self) -> Option<Vec<PoolMemberStatus>> {
+        match self {
+            Self::Pool(imp) => Some(imp.status()),
+            Self::Retryable(_) | Self::Http(_) | Self::Null => None,
+            #[cfg(test)]
+            Self::Mock(_) => None,
+        }
+    }
+
     pub fn stream<'a, H>(
         &'a self,
         messages: &[Message],
@@ -97,6 +131,7 @@ impl LlmClient {
             Self::Null => Box::pin(async { Ok(Reply::cancelled_empty()) }),
             Self::Http(imp) => imp.stream(messages, tools, handler, cancel),
             Self::Retryable(imp) => imp.stream(messages, tools, handler, cancel),
+            Self::Pool(imp) => imp.stream(messages, tools, handler, cancel),
             #[cfg(test)]
             Self::Mock(imp) => imp.get_result(),
         }
@@ -127,6 +162,7 @@ impl LlmClient {
         match self {
             Self::Http(imp) => Self::Http(imp.with_reasoning_effort(effort)),
             Self::Retryable(imp) => Self::Retryable(imp.with_reasoning_effort(effort)),
+            Self::Pool(imp) => Self::Pool(imp.with_reasoning_effort(effort)),
             Self::Null => self,
             #[cfg(test)]
             Self::Mock(_) => self,
@@ -140,6 +176,7 @@ impl LlmClient {
         match self {
             Self::Http(imp) => Self::Http(imp.with_model(model)),
             Self::Retryable(imp) => Self::Retryable(imp.with_model(model)),
+            Self::Pool(imp) => Self::Pool(imp.with_model(model)),
             Self::Null => self,
             #[cfg(test)]
             Self::Mock(_) => self,
@@ -153,6 +190,7 @@ impl LlmClient {
         match self {
             Self::Http(imp) => Self::Http(imp.with_session_id(session_id)),
             Self::Retryable(imp) => Self::Retryable(imp.with_session_id(session_id)),
+            Self::Pool(imp) => Self::Pool(imp.with_session_id(session_id)),
             Self::Null => self,
             #[cfg(test)]
             Self::Mock(_) => self,
@@ -165,6 +203,7 @@ impl LlmClient {
         match self {
             Self::Http(imp) => Self::Http(imp.with_client_name(name)),
             Self::Retryable(imp) => Self::Retryable(imp.with_client_name(name)),
+            Self::Pool(imp) => Self::Pool(imp.with_client_name(name)),
             Self::Null => self,
             #[cfg(test)]
             Self::Mock(_) => self,
@@ -178,6 +217,7 @@ impl LlmClient {
         match self {
             Self::Http(imp) => imp.model_id(),
             Self::Retryable(imp) => imp.model_id(),
+            Self::Pool(imp) => imp.model_id(),
             Self::Null => None,
             #[cfg(test)]
             Self::Mock(_) => None,
@@ -189,6 +229,7 @@ impl LlmClient {
         match self {
             Self::Http(imp) => imp.reasoning_effort(),
             Self::Retryable(imp) => imp.reasoning_effort(),
+            Self::Pool(imp) => imp.reasoning_effort(),
             Self::Null => None,
             #[cfg(test)]
             Self::Mock(_) => None,
@@ -203,6 +244,7 @@ impl LlmClient {
         match self {
             Self::Http(imp) => Self::Http(imp.with_web_search(enabled)),
             Self::Retryable(imp) => Self::Retryable(imp.with_web_search(enabled)),
+            Self::Pool(imp) => Self::Pool(imp.with_web_search(enabled)),
             Self::Null => self,
             #[cfg(test)]
             Self::Mock(_) => self,
@@ -215,6 +257,7 @@ impl LlmClient {
         match self {
             Self::Http(imp) => Some(imp.web_search()),
             Self::Retryable(imp) => imp.web_search(),
+            Self::Pool(imp) => imp.web_search(),
             Self::Null => None,
             #[cfg(test)]
             Self::Mock(_) => None,
@@ -222,11 +265,13 @@ impl LlmClient {
     }
 
     /// Select `/responses` or `/chat/completions` wire protocol.
+    /// No-op for [`Self::Pool`] because each member keeps its own wire protocol.
     #[must_use]
     pub fn with_wire_api(self, wire_api: http::WireApi) -> Self {
         match self {
             Self::Http(imp) => Self::Http(imp.with_wire_api(wire_api)),
             Self::Retryable(imp) => Self::Retryable(imp.with_wire_api(wire_api)),
+            Self::Pool(_) => self,
             Self::Null => self,
             #[cfg(test)]
             Self::Mock(_) => self,
@@ -239,12 +284,27 @@ impl LlmClient {
     /// or `"local"` for loopback endpoints.
     pub fn from_env() -> Result<Self, anyhow::Error> {
         let provider = crate::providers::active();
-        let base_url = provider.resolved_base_url();
+        let generic_base = crate::constants::envkey::var_fallback("GAMB_BASE_URL", "SAKANA_BASE_URL")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let generic_key = crate::constants::envkey::var_fallback("GAMB_API_KEY", "SAKANA_API_KEY")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let base_url = generic_base
+            .clone()
+            .unwrap_or_else(|| provider.resolved_base_url());
+        let lower_base = base_url.to_ascii_lowercase();
+        let is_loopback = provider.is_loopback()
+            || lower_base.starts_with("http://127.0.0.1")
+            || lower_base.starts_with("http://localhost")
+            || lower_base.starts_with("http://[::1]");
         let api_key = provider
             .api_key_from_env()
+            .or(generic_key)
+            .or_else(|| crate::credentials::load_provider_api_key(&provider.id))
             .or_else(crate::credentials::load_api_key)
-            .or_else(|| provider.is_loopback().then(|| "local".to_owned()))
-            .context("no API key: run `gamb login` or set GAMB_API_KEY")?;
+            .or_else(|| is_loopback.then(|| "local".to_owned()))
+            .context("no API key: run `gamb login`, set a provider API key, or pass --provider local")?;
         let model = crate::constants::envkey::var_fallback(
             crate::constants::envkey::MODEL,
             crate::constants::envkey::LEGACY_MODEL,
@@ -255,8 +315,13 @@ impl LlmClient {
             crate::constants::envkey::LEGACY_REASONING_EFFORT,
         )
         .unwrap_or_default();
+        let wire_api = if generic_base.is_some() {
+            http::WireApi::Responses
+        } else {
+            provider.wire_api()
+        };
         Ok(Self::new_http(base_url, api_key, model)
-            .with_wire_api(provider.wire_api())
+            .with_wire_api(wire_api)
             .with_reasoning_effort(&effort))
     }
 
@@ -282,6 +347,7 @@ impl LlmClient {
         match self {
             Self::Http(imp) => Self::Http(imp.with_metadata(metadata)),
             Self::Retryable(imp) => Self::Retryable(imp.with_metadata(metadata)),
+            Self::Pool(imp) => Self::Pool(imp.with_metadata(metadata)),
             Self::Null => Self::Null,
             #[cfg(test)]
             Self::Mock(_) => self,

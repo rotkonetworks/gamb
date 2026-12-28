@@ -34,6 +34,8 @@ pub enum RemoteTarget {
         port: Option<u16>,
         #[serde(default)]
         identity_file: Option<String>,
+        #[serde(default)]
+        known_hosts_file: Option<String>,
         #[serde(default = "default_zish")]
         zish_bin: String,
     },
@@ -121,6 +123,7 @@ pub fn build_zish_argv(target: &RemoteTarget, command: &str) -> Result<(String, 
             user,
             port,
             identity_file,
+            known_hosts_file,
             zish_bin,
         } => {
             if host.trim().is_empty() || host.starts_with('-') || host.chars().any(char::is_whitespace) {
@@ -135,6 +138,15 @@ pub fn build_zish_argv(target: &RemoteTarget, command: &str) -> Result<(String, 
                 "-o".to_owned(),
                 "StrictHostKeyChecking=yes".to_owned(),
             ];
+            if let Some(ref kh) = known_hosts_file {
+                if kh.trim().is_empty() || kh.starts_with('-') {
+                    return Err("invalid known_hosts file".into());
+                }
+                args.push("-o".to_owned());
+                args.push(format!("UserKnownHostsFile={kh}"));
+                args.push("-o".to_owned());
+                args.push("IdentitiesOnly=yes".to_owned());
+            }
             if let Some(p) = port {
                 args.push("-p".to_owned());
                 args.push(p.to_string());
@@ -235,13 +247,16 @@ mod tests {
             host: "atomman.local".into(),
             user: Some("rotko".into()),
             port: Some(2222),
-            identity_file: None,
+            identity_file: Some("/tmp/ephemeral_key".into()),
+            known_hosts_file: Some("/tmp/ephemeral_kh".into()),
             zish_bin: "zish".into(),
         };
         let (prog, args) = build_zish_argv(&ssh, "fq feats --max 5").unwrap();
         assert_eq!(prog, "ssh");
         assert!(args.contains(&"BatchMode=yes".to_owned()));
         assert!(args.contains(&"StrictHostKeyChecking=yes".to_owned()));
+        assert!(args.contains(&"UserKnownHostsFile=/tmp/ephemeral_kh".to_owned()));
+        assert!(args.contains(&"IdentitiesOnly=yes".to_owned()));
         assert_eq!(args.last().map(String::as_str), Some("fq feats --max 5"));
 
         let bad = RemoteTarget::Ssh {
@@ -249,6 +264,7 @@ mod tests {
             user: None,
             port: None,
             identity_file: None,
+            known_hosts_file: None,
             zish_bin: "zish".into(),
         };
         assert!(build_zish_argv(&bad, "ls").is_err());

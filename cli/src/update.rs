@@ -44,7 +44,7 @@ const RELEASE: bool = option_env!("GAMB_RELEASE_VERSION").is_some()
 const BIN: &str = "gamb";
 const CHANNEL: &str = crate::build_constants::UPDATER_CHANNEL;
 const BASE_URL: &str = crate::build_constants::UPDATER_BASE_URL;
-const INSTALL_HINT: &str = "curl -fsSL https://dl.code.sakana.ai/cli/install.sh | sh";
+const INSTALL_HINT: &str = "cargo install --path cli";
 /// What `install` adds to a shell profile when `~/.local/bin` is not on PATH.
 const PATH_LINE: &str = r#"export PATH="$HOME/.local/bin:$PATH""#;
 const FISH_PATH_LINE: &str = "fish_add_path --global $HOME/.local/bin";
@@ -728,7 +728,7 @@ mod tests {
         let built_in = option_env!("GAMB_CODE_BUILD_UPDATER_BASE_URL")
             .or(option_env!("SAKANA_CODE_BUILD_UPDATER_BASE_URL"))
             .filter(|url| !url.is_empty())
-            .unwrap_or("https://dl.code.sakana.ai/cli");
+            .unwrap_or("");
         assert_eq!(base_url_or_default(None), built_in.trim_end_matches('/'));
         assert_eq!(
             base_url_or_default(Some("http://127.0.0.1:8000/cli/".to_string())),

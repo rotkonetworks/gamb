@@ -18,7 +18,9 @@ use crate::constants::tool::CAPTURE_MAX_BYTES;
 use crate::ioutils::read_capped;
 use crate::ioutils::OutputSink;
 use crate::policy::Policy;
-use crate::project_config::{ShellBackend, ShellConfig};
+use crate::project_config::{
+    global_config_path, project_config_path, MiddlewareActivation, ShellBackend, ShellConfig,
+};
 use crate::process_tree::ProcessTree;
 use crate::sandbox;
 use crate::tools::macros::define_tool;
@@ -113,6 +115,17 @@ pub(super) async fn run_with_config(
     cancel: &tokio_util::sync::CancellationToken,
     sink: OutputSink<'_>,
 ) -> anyhow::Result<ToolOutput> {
+    if shell_cfg.backend == ShellBackend::Zish && no_python_guard_enabled(workdir) {
+        if let Some(reason) = crate::zish_feats::check_no_python(command) {
+            return Ok(ToolOutput {
+                output: format!("exit code 126\nelapsed 0.0s\nstderr:\n{reason}\n"),
+                exit_code: Some(126),
+                used: Vec::new(),
+                images: Vec::new(),
+            });
+        }
+    }
+
     let started = std::time::Instant::now();
     let trace_path = match shell_cfg.backend {
         ShellBackend::Zish => shell_cfg.trace_path.as_deref(),
@@ -177,6 +190,29 @@ pub(super) async fn run_with_config(
         used: Vec::new(),
         images: Vec::new(),
     })
+}
+
+/// Returns `true` unless `@std/no-python-guard` (or middleware globally) is
+/// explicitly disabled in the global or workspace config.
+fn no_python_guard_enabled(workdir: &Path) -> bool {
+    const GUARD_ID: &str = "@std/no-python-guard";
+    for path in [
+        global_config_path(),
+        Some(project_config_path(workdir)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(activation) = MiddlewareActivation::load(&path) {
+            if !activation.is_active() || !activation.module_enabled(GUARD_ID) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// One record written by `zish/src/trace.zig` to `fd 3` JSONL trace output.
@@ -564,6 +600,43 @@ mod tests {
         assert_eq!(format_command(ShellBackend::Bash, "echo hi", Some(p)), "echo hi");
         assert_eq!(format_command(ShellBackend::Zish, "echo hi", Some(p)), "echo hi");
         assert_eq!(format_command(ShellBackend::Zish, "echo hi", None), "echo hi");
+    }
+
+    #[tokio::test]
+    async fn zish_backend_blocks_python_with_exit_126() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ShellConfig {
+            backend: ShellBackend::Zish,
+            path: None,
+            trace_path: None,
+        };
+        let out = run_with_config(
+            &cfg,
+            &nopolicy(),
+            dir.path(),
+            "curl -s https://example.com | python3 -c 'import json'",
+            std::time::Duration::from_secs(5),
+            &nocancel(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, Some(126));
+        assert!(out.output.starts_with("exit code 126\nelapsed 0.0s\nstderr:\n"));
+        assert!(out.output.contains("jget"));
+    }
+
+    #[tokio::test]
+    async fn zish_backend_respects_project_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join(".gamb");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            "[runtime.middleware_activation.modules]\n\"@std/no-python-guard\" = false\n",
+        )
+        .unwrap();
+        assert!(!no_python_guard_enabled(dir.path()));
     }
 
     #[test]

@@ -138,9 +138,16 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
     SlashCmd {
         name: "provider",
         aliases: &[],
-        desc: "List known providers (local, venice, openrouter, anthropic, openai)",
+        desc: "List or switch providers (openrouter, venice, anthropic, openai, gemini, local)",
         needs_idle: false,
         run: provider_cmd,
+    },
+    SlashCmd {
+        name: "pool",
+        aliases: &[],
+        desc: "Inspect or set multi-provider failover pool (/pool local,claude,openai,gemini)",
+        needs_idle: false,
+        run: pool_cmd,
     },
     SlashCmd {
         name: "topup",
@@ -148,6 +155,13 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         desc: "Venice / OpenRouter credit top-up (Zcash via checkout.rozo.ai/zec)",
         needs_idle: false,
         run: topup_cmd,
+    },
+    SlashCmd {
+        name: "feedback",
+        aliases: &[],
+        desc: "Send bug report or feedback to Rotko tickets (/feedback <message>)",
+        needs_idle: false,
+        run: feedback_cmd,
     },
     SlashCmd {
         name: "compact",
@@ -344,43 +358,130 @@ fn harness_cmd(app: &mut App, args: &str) {
 fn provider_cmd(app: &mut App, args: &str) {
     let trimmed = args.trim();
     let providers = sakanacode_core::providers::all();
+    let active_id = app
+        .provider()
+        .map(str::to_owned)
+        .unwrap_or_else(|| sakanacode_core::providers::active().id.clone());
     if trimmed.is_empty() {
-        let mut lines = vec!["· Providers (launch with --provider <id>):".to_owned()];
+        let mut lines = vec!["· Providers (switch with /provider <id>):".to_owned()];
         for p in providers {
+            let mark = if p.id.eq_ignore_ascii_case(&active_id) {
+                "*"
+            } else {
+                " "
+            };
+            let state = if p.is_loopback() {
+                "[local]"
+            } else if p.api_key_from_env().is_some() {
+                "[env]"
+            } else if sakanacode_core::credentials::load_provider_api_key(&p.id).is_some() {
+                "[vault]"
+            } else {
+                "[not set]"
+            };
             let name = p.display_name.as_deref().unwrap_or(&p.id);
-            lines.push(format!("  - {:<12} {:<20} {}", p.id, name, p.resolved_base_url()));
+            lines.push(format!(
+                "  {mark} {:<12} {:<18} {:<10} {}",
+                p.id,
+                name,
+                state,
+                p.resolved_base_url()
+            ));
         }
         app.note(lines.join("\n"));
         return;
     }
+    if app.is_busy() {
+        app.note(BUSY.to_owned());
+        return;
+    }
+    let canonical = crate::auth::resolve_alias(trimmed);
     match providers
         .into_iter()
-        .find(|p| p.id.eq_ignore_ascii_case(trimmed))
+        .find(|p| p.id.eq_ignore_ascii_case(canonical))
     {
         Some(p) => {
-            let mut msg = format!(
-                "· {}: {} ({:?})",
-                p.id,
-                p.resolved_base_url(),
-                p.wire_api()
-            );
-            if let Some(u) = p.topup_url {
-                msg.push_str(&format!("\n  Top up: {u}"));
-            }
-            if let Some(u) = p.api_key_url {
-                msg.push_str(&format!("\n  API key: {u}"));
-            }
-            app.note(msg);
+            app.request = Some(Request::SwitchProvider(p.id));
         }
         None => app.note(format!(
-            "· Unknown provider `{trimmed}` (try: local, venice, openrouter, anthropic, openai)"
+            "· Unknown provider `{trimmed}` (try: openrouter, venice, anthropic, openai, gemini, local)"
         )),
     }
+}
+
+fn pool_cmd(app: &mut App, args: &str) {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        let pool = app.pool();
+        if pool.is_empty() {
+            app.note(
+                "· Pool is off (single-provider mode).\n  Enable with: /pool local,claude,openai,gemini  (or provider:model specs)"
+                    .to_owned(),
+            );
+            return;
+        }
+        let prefs = crate::prefs::load();
+        let mut lines = vec!["· Active failover pool (priority order):".to_owned()];
+        for (idx, spec) in pool.iter().enumerate() {
+            match crate::spawn::resolve_pool_entry(spec, &prefs) {
+                Ok((p, model, _)) => {
+                    let state = if p.is_loopback()
+                        || p.api_key_from_env().is_some()
+                        || sakanacode_core::credentials::load_provider_api_key(&p.id).is_some()
+                    {
+                        "[ready]"
+                    } else {
+                        "[no key]"
+                    };
+                    lines.push(format!("  {}. {:<12} {:<28} {state}", idx + 1, p.id, model));
+                }
+                Err(e) => lines.push(format!("  {}. {spec}  [invalid: {e}]", idx + 1)),
+            }
+        }
+        lines.push("  Disable with: /pool off".to_owned());
+        app.note(lines.join("\n"));
+        return;
+    }
+    if app.is_busy() {
+        app.note(BUSY.to_owned());
+        return;
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "off" | "none" | "clear") {
+        app.request = Some(Request::SetPool(Vec::new()));
+        return;
+    }
+    let specs: Vec<String> = trimmed
+        .split([',', ' ', '\t'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if specs.is_empty() {
+        app.note("· Provide at least one provider (or `/pool off`)".to_owned());
+        return;
+    }
+    let prefs = crate::prefs::load();
+    for spec in &specs {
+        if let Err(e) = crate::spawn::resolve_pool_entry(spec, &prefs) {
+            app.note(format!("· Invalid pool entry `{spec}`: {e}"));
+            return;
+        }
+    }
+    app.request = Some(Request::SetPool(specs));
 }
 
 fn topup_cmd(app: &mut App, args: &str) {
     let arg = (!args.trim().is_empty()).then_some(args.trim());
     app.note(crate::topup::tui_summary(arg));
+}
+
+fn feedback_cmd(app: &mut App, args: &str) {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        app.note("· Usage: /feedback <describe the bug or suggestion>".to_owned());
+        return;
+    }
+    app.request = Some(Request::Feedback(trimmed.to_owned()));
 }
 
 /// Parse a composer line into a slash command name and its argument.
@@ -582,7 +683,7 @@ mod tests {
             .collect();
         assert_eq!(
             gated,
-            ["model", "effort", "compact", "copy", "edit", "clear", "resume", "fork", "login"]
+            ["model", "effort", "harness", "compact", "copy", "edit", "clear", "resume", "fork", "login"]
         );
 
         for name in gated {

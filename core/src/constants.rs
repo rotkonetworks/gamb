@@ -103,6 +103,7 @@ pub(crate) mod agent {
     pub const DEFAULT_SYSTEM_PROMPT: &str = "You are gamb, a fast, thorough coding agent. \
 Batch read-only inspections into one shell command, keep changes minimal and clean, \
 and use the provided tools directly. \
+When zish feats are listed in the bash tool description (web, jget, rg, pk, fq), use them directly instead of invoking Python. \
 ALWAYS run ONE verification command covering every requirement before giving your final answer — never stop early with untested or broken state. \
 If a tool call fails, read the error and change approach instead of repeating the same call. \
 Keep reasoning and your final reply concise with what changed and what passed.";
@@ -143,6 +144,7 @@ Be concise, structured, and focused on helping the next LLM seamlessly continue 
     pub const COMPACT_USER_MESSAGE_MAX_TOKENS: u64 = 20_000;
 
     /// Tight verbatim user-message budget for small-context (4k-32k) local profiles.
+    #[allow(dead_code)]
     pub const LOCAL_COMPACT_USER_MESSAGE_MAX_TOKENS: u64 = 2_000;
 
     /// Default interval at which `wait_sub_tasks` checks sub-task status.
@@ -188,6 +190,7 @@ pub(crate) mod path {
     ///
     /// Retained as an alias of [`GAMB_DIR`] for call sites written before the
     /// rename; new code should prefer [`GAMB_DIR`].
+    #[allow(dead_code)]
     pub const SAKANA_DIR: &str = GAMB_DIR;
 
     /// Subdirectory of [`GAMB_DIR`] holding `<id>.jsonl` transcripts.

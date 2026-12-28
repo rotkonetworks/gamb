@@ -8,6 +8,7 @@
 //! compaction trigger only runs at turn boundaries — a tool-heavy turn grows
 //! the context well past the point where the check last looked.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Once, RwLock};
 
@@ -18,19 +19,49 @@ use crate::constants::agent::{AUTO_COMPACT_WINDOW_PERCENT, FALLBACK_AUTO_COMPACT
 use crate::constants::path::{LEGACY_SAKANA_DIR, MODELS_CACHE_FILE};
 use crate::providers;
 
-static MODELS: LazyLock<RwLock<Vec<ModelMetadata>>> = LazyLock::new(|| {
+static ACTIVE_PROVIDER: LazyLock<RwLock<String>> =
+    LazyLock::new(|| RwLock::new(providers::active().id.to_ascii_lowercase()));
+
+static MODELS: LazyLock<RwLock<BTreeMap<String, Vec<ModelMetadata>>>> = LazyLock::new(|| {
+    let mut map = BTreeMap::new();
+    let initial = providers::active().id.to_ascii_lowercase();
+    let cached = load_cached_models(&initial);
+    map.insert(initial, cached);
+    RwLock::new(map)
+});
+
+fn load_cached_models(provider_id: &str) -> Vec<ModelMetadata> {
     // Prefer the `.gamb` cache; a still-unmigrated `.sakana` cache is the
     // only copy of fetched lists until the next refresh overwrites it.
-    let mut cached = cache_path().map_or_default(|path| {
-        CacheFile::read(&path).take(&providers::active().id)
-    });
+    let mut cached = cache_path().map_or_default(|path| CacheFile::read(&path).take(provider_id));
     if cached.is_empty() {
-        cached = legacy_cache_path().map_or_default(|path| {
-            CacheFile::read(&path).take(&providers::active().id)
-        });
+        cached =
+            legacy_cache_path().map_or_default(|path| CacheFile::read(&path).take(provider_id));
     }
-    RwLock::new(cached)
-});
+    cached
+}
+
+/// Select the active provider for the in-memory model catalog and lazily load
+/// its cached list without discarding other providers' in-memory catalogs.
+pub fn select_provider(provider_id: &str) {
+    let key = provider_id.to_ascii_lowercase();
+    {
+        let mut active = ACTIVE_PROVIDER.write().unwrap();
+        if *active != key {
+            *active = key.clone();
+        }
+    }
+    let already_loaded = MODELS.read().unwrap().contains_key(&key);
+    if !already_loaded {
+        let cached = load_cached_models(&key);
+        MODELS.write().unwrap().entry(key).or_insert(cached);
+    }
+}
+
+/// The provider id currently backing the in-memory model catalog.
+pub fn active_provider_id() -> String {
+    ACTIVE_PROVIDER.read().unwrap().clone()
+}
 
 /// One model from `/models`, including local overrides, stored in `models.json`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -88,35 +119,68 @@ const fn limit_for_window(context_window: u64) -> u64 {
 /// Fetch the active provider's models, then store and cache them. Returns the
 /// ids in listing order.
 pub async fn refresh(api_key: &str) -> Result<Vec<String>, LlmError> {
-    let fetched = providers::active().list_models(api_key).await?;
+    refresh_for(providers::active(), api_key).await
+}
+
+/// Fetch `provider`'s models, then store and cache them under `provider.id`.
+/// Returns the ids in listing order.
+pub async fn refresh_for(
+    provider: &providers::Provider,
+    api_key: &str,
+) -> Result<Vec<String>, LlmError> {
+    let fetched = provider.list_models(api_key).await?;
     let ids = fetched.iter().map(|m| m.id.clone()).collect();
-    update(fetched);
+    update_for(&provider.id, fetched);
     Ok(ids)
 }
 
 /// Replace the active provider's models with a fetched list. The write lock
 /// spans the cache update, so two refreshes can't interleave it.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn update(fetched: Vec<ModelMetadata>) {
+    update_for(&active_provider_id(), fetched);
+}
+
+fn update_for(provider_id: &str, fetched: Vec<ModelMetadata>) {
+    let key = provider_id.to_ascii_lowercase();
     let mut models = MODELS.write().unwrap();
     if let Some(path) = cache_path_for_write() {
-        save(&path, &providers::active().id, &fetched);
+        save(&path, provider_id, &fetched);
     }
-    *models = fetched;
+    models.insert(key, fetched);
+}
+
+/// Model ids cached or fetched for `provider_id`, in listing order.
+pub fn model_ids_for(provider_id: &str) -> Vec<String> {
+    let key = provider_id.to_ascii_lowercase();
+    if let Some(list) = MODELS.read().unwrap().get(&key) {
+        return list.iter().map(|m| m.id.clone()).collect();
+    }
+    let cached = load_cached_models(&key);
+    let ids = cached.iter().map(|m| m.id.clone()).collect();
+    MODELS.write().unwrap().entry(key).or_insert(cached);
+    ids
 }
 
 /// The active provider's model ids, cached or fetched, in listing order.
 pub fn model_ids() -> Vec<String> {
-    MODELS
-        .read()
-        .unwrap()
-        .iter()
-        .map(|m| m.id.clone())
-        .collect()
+    model_ids_for(&active_provider_id())
+}
+
+/// The efforts `model_id` accepts for `provider_id`, or the active catalog
+/// provider when `provider_id` is `None`.
+pub fn reasoning_efforts_for(provider_id: Option<&str>, model_id: &str) -> Vec<String> {
+    let provider = provider_id
+        .and_then(providers::by_id)
+        .or_else(|| providers::by_id(&active_provider_id()))
+        .unwrap_or_else(|| providers::active().clone());
+    provider.efforts_for(model_id).to_vec()
 }
 
 /// The efforts `model_id` accepts, from `providers.json`.
 pub fn reasoning_efforts(model_id: &str) -> Vec<String> {
-    providers::active().efforts_for(model_id).to_vec()
+    reasoning_efforts_for(None, model_id)
 }
 
 /// Whether a picker should list `model_id`: anything its provider doesn't mark
@@ -143,13 +207,15 @@ pub fn is_preferred(model_id: &str) -> bool {
     read_model(model_id, |model| model.is_preferred).unwrap_or(false)
 }
 
-/// `model_id`'s entry, read under the lock; only what `f` returns escapes.
+/// `model_id`'s entry for the active provider, read under the lock; only what
+/// `f` returns escapes.
 fn read_model<T>(model_id: &str, f: impl FnOnce(&ModelMetadata) -> Option<T>) -> Option<T> {
+    let key = active_provider_id();
     MODELS
         .read()
         .unwrap()
-        .iter()
-        .find(|m| m.id == model_id)
+        .get(&key)
+        .and_then(|list| list.iter().find(|m| m.id == model_id))
         .and_then(f)
 }
 
@@ -367,5 +433,45 @@ mod tests {
                 "{m:?}: resolved limit must stay below the window"
             );
         }
+    }
+
+    #[test]
+    fn select_provider_updates_active_id_and_efforts() {
+        let prev = active_provider_id();
+        select_provider("sakana");
+        assert_eq!(active_provider_id(), "sakana");
+        assert_eq!(reasoning_efforts("fugu-max"), vec!["high", "xhigh"]);
+        assert_eq!(
+            reasoning_efforts_for(Some("openrouter"), "anthropic/claude-sonnet-4"),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+
+        select_provider("local");
+        assert_eq!(active_provider_id(), "local");
+        assert_eq!(
+            reasoning_efforts("any-local-model"),
+            vec!["low", "medium", "high", "xhigh"]
+        );
+
+        // Concurrent provider catalogs coexist without overwriting each other.
+        {
+            let mut map = MODELS.write().unwrap();
+            map.insert("test-prov-a".to_owned(), vec![model("model-a")]);
+            map.insert("test-prov-b".to_owned(), vec![model("model-b")]);
+        }
+        assert_eq!(model_ids_for("test-prov-a"), vec!["model-a"]);
+        assert_eq!(model_ids_for("test-prov-b"), vec!["model-b"]);
+        select_provider("test-prov-a");
+        assert_eq!(model_ids(), vec!["model-a"]);
+        select_provider("test-prov-b");
+        assert_eq!(model_ids(), vec!["model-b"]);
+        {
+            let mut map = MODELS.write().unwrap();
+            map.remove("test-prov-a");
+            map.remove("test-prov-b");
+        }
+
+        // Restore prior provider for other tests sharing the process.
+        select_provider(&prev);
     }
 }

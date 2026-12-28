@@ -42,7 +42,10 @@ pub async fn run(
     // Show live OpenRouter credits balance when a key is available.
     if provider_id == "openrouter" {
         if let Some(p) = providers::by_id("openrouter") {
-            let key = p.api_key_from_env().unwrap_or_default();
+            let key = p
+                .api_key_from_env()
+                .or_else(|| sakanacode_core::credentials::load_provider_api_key(&p.id))
+                .unwrap_or_default();
             if !key.is_empty() {
                 let quota = p.quota(&key).await;
                 if let Some(payg) = quota.pay_as_you_go {

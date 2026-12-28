@@ -36,3 +36,11 @@ max_bytes = 6144
 # [runtime.roles.critic]
 # base_url = "http://127.0.0.1:8082/v1"
 # model = "deepseek-r1-32b"
+
+# Optional multi-provider quota failover pool (spills across providers on
+# 429, quota exhaustion, 5xx, or offline local GPU).
+# Entries accept provider ids/aliases or `provider:model` specs.
+# [runtime.pool]
+# order = ["local", "anthropic", "openai", "gemini"]
+# rate_limit_cooldown_secs = 60
+# quota_cooldown_secs = 900

@@ -183,7 +183,7 @@ impl Runtime {
             {
                 self.models_rx = None;
                 if let Ok(models) = models {
-                    let saved = crate::prefs::load().model;
+                    let saved = crate::prefs::load().model_for(self.app.provider()).0;
                     self.app.set_known_models(models, saved.as_deref());
                 }
             },
@@ -240,6 +240,9 @@ impl Runtime {
                 self.respawn_with(self.client()?).await;
             }
             Request::Login => self.login().await?,
+            Request::SwitchProvider(provider_id) => self.switch_provider(&provider_id).await?,
+            Request::SetPool(entries) => self.set_pool(entries).await,
+            Request::Feedback(message) => self.submit_feedback(message).await,
             Request::Clear => self.clear()?,
             Request::Resume => self.resume().await?,
             Request::Fork => self.fork().await?,
@@ -247,7 +250,7 @@ impl Runtime {
             // A second `/usage` while one is in flight is answered by the first.
             Request::Usage => {
                 if self.quota_rx.is_none() {
-                    self.quota_rx = Some(super::spawn_quota_query());
+                    self.quota_rx = Some(super::spawn_quota_query(self.app.provider()));
                 }
             }
         }
@@ -266,6 +269,7 @@ impl Runtime {
             onboarding::run(
                 &mut guard,
                 &mut self.term_rx,
+                None,
                 session_picker::Context::InSession,
             )
             .await
@@ -276,28 +280,170 @@ impl Runtime {
         let Some(signed_in) = stored? else {
             return Ok(());
         };
+        self.finish_provider_switch(
+            &signed_in.provider_id,
+            signed_in.store,
+            signed_in.promotion_credit,
+        )
+        .await;
+        Ok(())
+    }
+
+    /// `/provider <id>`: switch live if already connected (or local), else open
+    /// onboarding preselected to that provider.
+    async fn switch_provider(&mut self, provider_id: &str) -> Result<()> {
+        let Some(provider) = sakanacode_core::providers::by_id(provider_id) else {
+            self.app
+                .note(format!("· Unknown provider `{provider_id}`"));
+            return Ok(());
+        };
+        let ready = provider.is_loopback()
+            || provider.api_key_from_env().is_some()
+            || sakanacode_core::credentials::load_provider_api_key(&provider.id).is_some();
+        if ready {
+            self.finish_provider_switch(&provider.id, None, None).await;
+            return Ok(());
+        }
+        self.screen.erase_tail(&mut std::io::stdout().lock())?;
+        let stored = {
+            let mut guard = TerminalGuard::new()?;
+            status::set(Status::SignIn);
+            onboarding::run(
+                &mut guard,
+                &mut self.term_rx,
+                Some(&provider.id),
+                session_picker::Context::InSession,
+            )
+            .await
+        };
+        self.guard.resume()?;
+        self.screen.reset();
+        let Some(signed_in) = stored? else {
+            return Ok(());
+        };
+        self.finish_provider_switch(
+            &signed_in.provider_id,
+            signed_in.store,
+            signed_in.promotion_credit,
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Apply a provider switch/login: persist default, select provider-specific
+    /// model/effort/catalog, respawn the session, and trigger `/models` refresh.
+    async fn finish_provider_switch(
+        &mut self,
+        provider_id: &str,
+        store: Option<sakanacode_core::credentials::KeyStore>,
+        promotion_credit: Option<crate::promotion_credit::PromotionCredit>,
+    ) {
+        let Some(provider) = sakanacode_core::providers::by_id(provider_id) else {
+            self.app
+                .note(format!("· Unknown provider `{provider_id}`"));
+            return;
+        };
+        let prev_settings = self.app.client_settings();
+        let prev_catalog = sakanacode_core::model_catalog::active_provider_id();
+        let (model, effort) = resolve_provider_model(&provider);
+        self.app.set_pool(Vec::new());
+        self.app
+            .apply_provider_change(provider.id.clone(), model.clone(), effort);
         match self.client() {
             Ok(client) => {
+                let _ = crate::prefs::save_pool(&[]);
+                let _ = crate::prefs::save_provider(&provider.id);
                 self.respawn_with(client).await;
-                self.app.note(format!(
-                    "· Signed in — key saved to {}; the session reconnected",
-                    signed_in.store
-                ));
-                if let Some(credit) = &signed_in.promotion_credit {
+                self.models_rx = Some(super::spawn_model_discovery(self.app.provider()));
+                let label = provider.display_name.as_deref().unwrap_or(&provider.id);
+                match store {
+                    Some(store) => self.app.note(format!(
+                        "· Connected to {label} ({model}) — key saved to {store}; the session reconnected"
+                    )),
+                    None if provider.is_loopback() => self.app.note(format!(
+                        "· Connected to {label} ({model}, local — no API key required)"
+                    )),
+                    None => self.app.note(format!(
+                        "· Switched provider to {label} ({model})"
+                    )),
+                }
+                if let Some(credit) = &promotion_credit {
                     self.app
                         .note(format!("· {}", credit.grant_message(&TimeZone::system())));
                 }
-                if let Some(note) = super::app::env_key_note() {
+                if let Some(note) = super::app::env_key_note(self.app.provider()) {
                     self.app.note(format!("· {note}"));
                 }
             }
-            // Key stored but unusable (should not happen): keep the old
-            // session rather than dying inside the TUI.
-            Err(e) => self.app.note(format!(
-                "· Sign-in saved a key, but it can't be used: {e:#}"
-            )),
+            Err(e) => {
+                sakanacode_core::model_catalog::select_provider(&prev_catalog);
+                self.app.set_pool(prev_settings.pool);
+                self.app.apply_provider_change(
+                    prev_settings.provider.unwrap_or(prev_catalog),
+                    prev_settings.model,
+                    prev_settings.effort,
+                );
+                self.app.note(format!(
+                    "· Could not switch to {}: {e:#}",
+                    provider.display_name.as_deref().unwrap_or(&provider.id)
+                ));
+            }
         }
-        Ok(())
+    }
+
+    /// `/feedback <message>`: submit a redacted report to `tikd` (or offline outbox).
+    async fn submit_feedback(&mut self, message: String) {
+        let settings = self.app.client_settings();
+        match crate::feedback::submit_feedback(
+            &message,
+            crate::feedback::FeedbackOptions::default(),
+            &settings,
+            &self.cwd,
+        )
+        .await
+        {
+            Ok(outcome) if outcome.saved_local.is_some() => {
+                let path = outcome.saved_local.unwrap();
+                self.app.note(format!(
+                    "· Feedback saved offline to {} (set TIK_URL to submit remotely)",
+                    path.display()
+                ));
+            }
+            Ok(outcome) if outcome.deduplicated => self.app.note(format!(
+                "· Feedback recorded (duplicate #{} of {})",
+                outcome.duplicate_count, outcome.id
+            )),
+            Ok(outcome) => self
+                .app
+                .note(format!("· Feedback submitted: {}", outcome.id)),
+            Err(e) => self.app.note(format!("· Feedback failed: {e:#}")),
+        }
+    }
+
+    /// `/pool ...`: configure or disable the multi-provider failover pool live.
+    async fn set_pool(&mut self, entries: Vec<String>) {
+        let prev_pool = self.app.pool().to_vec();
+        self.app.set_pool(entries.clone());
+        match self.client() {
+            Ok(client) => {
+                let _ = crate::prefs::save_pool(&entries);
+                self.respawn_with(client).await;
+                if entries.is_empty() {
+                    self.app.note("· Pool disabled (single-provider mode).".to_owned());
+                } else {
+                    super::spawn_pool_model_discovery(entries.clone());
+                    self.app.note(format!(
+                        "· Pool updated: {} (failover active)",
+                        entries.join(" → ")
+                    ));
+                }
+            }
+            Err(e) => {
+                self.app.set_pool(prev_pool);
+                self.app
+                    .note(format!("· Could not activate pool: {e:#}"));
+            }
+        }
     }
 
     /// `/clear`, Codex semantics: hard-wipe the terminal — visible screen AND
@@ -546,6 +692,25 @@ impl Runtime {
     }
 }
 
+fn resolve_provider_model(provider: &sakanacode_core::providers::Provider) -> (String, Option<String>) {
+    sakanacode_core::model_catalog::select_provider(&provider.id);
+    let (saved_model, saved_effort) = crate::prefs::load().model_for(Some(&provider.id));
+    let default_model = provider
+        .default_model()
+        .unwrap_or(if provider.is_loopback() {
+            "local"
+        } else {
+            sakanacode_core::client::DEFAULT_MODEL
+        });
+    let listed = sakanacode_core::model_catalog::model_ids();
+    let model = crate::unnamed_model_for(saved_model.as_deref(), &listed, default_model);
+    let offered = provider.efforts_for(&model);
+    let effort = saved_effort
+        .filter(|e| offered.iter().any(|o| o == e))
+        .or_else(|| offered.first().cloned());
+    (model, effort)
+}
+
 /// The session event loop.
 ///
 /// The chat itself never touches the alternate screen — onboarding still
@@ -556,7 +721,7 @@ pub(super) async fn run(
     cwd: PathBuf,
     mode: PermissionMode,
     allow_network: bool,
-    settings: ClientSettings,
+    mut settings: ClientSettings,
     engine: Option<String>,
     resume: super::Resume,
     store: Arc<SessionStore>,
@@ -583,9 +748,28 @@ pub(super) async fn run(
             let mut guard = TerminalGuard::new()?;
             input = Some(super::input::spawn_thread(term_tx.clone()));
             status::set(Status::SignIn);
-            match onboarding::run(&mut guard, &mut term_rx, session_picker::Context::Launch).await?
+            match onboarding::run(
+                &mut guard,
+                &mut term_rx,
+                settings.provider.as_deref(),
+                session_picker::Context::Launch,
+            )
+            .await?
             {
-                Some(signed_in) => (super::client(&settings)?, Some(signed_in)),
+                Some(signed_in) => {
+                    settings.provider = Some(signed_in.provider_id.clone());
+                    let _ = crate::prefs::save_provider(&signed_in.provider_id);
+                    if !settings.model_named {
+                        if let Some(provider) =
+                            sakanacode_core::providers::by_id(&signed_in.provider_id)
+                        {
+                            let (model, effort) = resolve_provider_model(&provider);
+                            settings.model = model;
+                            settings.effort = effort;
+                        }
+                    }
+                    (super::client(&settings)?, Some(signed_in))
+                }
                 None => return Ok(()),
             }
         }
@@ -692,7 +876,16 @@ pub(super) async fn run(
         app.commit(Block::Notice(Notice::sandbox(warning)));
     }
     if let Some(signed_in) = onboarded {
-        app.note(format!("· Signed in — key saved to {}", signed_in.store));
+        match &signed_in.store {
+            Some(store) => app.note(format!(
+                "· Connected to {} — key saved to {store}",
+                signed_in.provider_name
+            )),
+            None => app.note(format!(
+                "· Connected to {} (local, no API key required)",
+                signed_in.provider_name
+            )),
+        }
         if let Some(credit) = &signed_in.promotion_credit {
             app.note(format!("· {}", credit.grant_message(&TimeZone::system())));
         }
@@ -704,6 +897,10 @@ pub(super) async fn run(
         app.note(note.clone());
     }
 
+    let models_rx = Some(super::spawn_model_discovery(app.provider()));
+    if !app.pool().is_empty() {
+        super::spawn_pool_model_discovery(app.pool().to_vec());
+    }
     let mut rt = Runtime {
         app,
         convo,
@@ -712,7 +909,7 @@ pub(super) async fn run(
         guard,
         input,
         term_rx,
-        models_rx: Some(super::spawn_model_discovery()),
+        models_rx,
         update_rx: Some(crate::update::spawn_background()),
         quota_rx: None,
         tick: tokio::time::interval(Duration::from_millis(90)),

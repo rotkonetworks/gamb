@@ -42,6 +42,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 )]
 pub struct Cli {
     /// Override the model for this run (over GAMB_MODEL).
+    /// Override the model for this run (over GAMB_MODEL). Accepts either a bare
+    /// model id or `provider:model` (e.g. `gemini:gemini-2.5-pro`,
+    /// `openrouter:anthropic/claude-sonnet-4`).
     #[arg(long, value_name = "NAME", global = true)]
     pub model: Option<String>,
 
@@ -68,9 +71,15 @@ pub struct Cli {
     pub harness: Option<String>,
 
     /// Provider id from bundled/user `providers.json` (`local`, `venice`,
-    /// `openrouter`, `anthropic`, `openai`, `sakana`).
+    /// `openrouter`, `anthropic`, `openai`, `gemini`, `sakana`).
     #[arg(long, value_name = "PROVIDER", global = true)]
     pub provider: Option<String>,
+
+    /// Comma-separated multi-provider quota failover pool (e.g.
+    /// `--pool local,anthropic,openai,gemini` or
+    /// `--pool local,anthropic:claude-sonnet-4-20250514`).
+    #[arg(long, value_name = "SPEC", value_delimiter = ',', global = true)]
+    pub pool: Vec<String>,
 
     /// Working directory the commands report on.
     #[arg(
@@ -157,6 +166,10 @@ pub enum Command {
     },
     /// Sign in and store an API key on this machine.
     Login {
+        /// Provider id or alias (`openrouter`, `venice`, `anthropic`, `openai`, `sakana`, `tee`).
+        provider: Option<String>,
+        /// Enclave URL when signing in with `tee` (e.g. `https://5cdd9ad6.tee.rotko.net`).
+        url: Option<String>,
         /// Paste an API key manually instead of the browser flow.
         #[arg(long, conflicts_with = "browser")]
         manual: bool,
@@ -164,9 +177,18 @@ pub enum Command {
         /// without a display, where the paste flow is used).
         #[arg(long)]
         browser: bool,
+        /// Show login status for all configured providers and exit.
+        #[arg(long)]
+        status: bool,
     },
     /// Remove the stored API key from this machine.
-    Logout,
+    Logout {
+        /// Provider id or alias to remove (omit to remove the active provider key).
+        provider: Option<String>,
+        /// Remove stored keys for all providers.
+        #[arg(long)]
+        all: bool,
+    },
     /// Top up Venice AI or OpenRouter credits (including Zcash via ROZO Checkout).
     Topup {
         /// Target service: `venice` (default) or `openrouter`.
@@ -180,6 +202,43 @@ pub enum Command {
         /// Print URLs without launching a browser.
         #[arg(long)]
         no_open: bool,
+    },
+    /// Attest and connect to an ephemeral AMD SEV-SNP confidential worker.
+    Worker {
+        #[command(subcommand)]
+        cmd: WorkerCmd,
+    },
+    /// Send a bug report or feedback item to Rotko tickets (`TIK_URL`, or offline outbox).
+    Feedback {
+        /// Short feedback message (first line becomes the ticket title).
+        message: String,
+        /// Feedback category (`bug`, `feature`, `perf`, `security`, `ux`, `feedback`).
+        #[arg(long, default_value = "feedback")]
+        kind: crate::feedback::FeedbackKind,
+        /// Severity (`low`, `medium`, `high`, `critical`).
+        #[arg(long, default_value = "medium")]
+        severity: crate::feedback::FeedbackSeverity,
+        /// Source application id (defaults to `[runtime.tickets].app` or `gamb`).
+        #[arg(long)]
+        app: Option<String>,
+        /// Optional repository identifier (e.g. `rotko/gamb`).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Optional reproduction steps.
+        #[arg(long)]
+        repro: Option<String>,
+        /// Optional contact handle/email for follow-up.
+        #[arg(long)]
+        contact: Option<String>,
+        /// Skip attaching redacted runtime diagnostics.
+        #[arg(long)]
+        no_diagnostics: bool,
+        /// Remote ticket server URL (overrides `TIK_URL` / `GAMB_TICKET_URL`).
+        #[arg(long)]
+        server: Option<String>,
+        /// App ingest token (overrides `TIK_APP_TOKEN` / `GAMB_TICKET_APP_TOKEN`).
+        #[arg(long)]
+        app_token: Option<String>,
     },
     /// Inspect and validate the project's wasm middleware modules.
     Module {
@@ -208,6 +267,43 @@ pub enum Command {
     /// all; `cli/build.rs` decides.
     #[cfg(has_third_party_licenses)]
     ShowThirdPartyLicenses,
+}
+
+/// `gamb worker …`: attested ephemeral confidential worker commands.
+#[derive(Debug, Subcommand)]
+pub enum WorkerCmd {
+    /// Attest a confidential worker's SEV-SNP quote and open a pinned SSH session.
+    Connect {
+        /// Worker attestation URL (e.g. `https://w1.tee.rotko.net:8444`).
+        url: String,
+        /// Expected 64-hex `dm-verity` root hash pin.
+        #[arg(long)]
+        roothash: Option<String>,
+        /// Optional remote command to execute instead of an interactive shell.
+        #[arg(long)]
+        exec: Option<String>,
+    },
+    /// Spawn a new ephemeral AMD SEV-SNP confidential worker, attest it, and connect.
+    Spawn {
+        /// Rotko Cloud API base URL.
+        #[arg(long, default_value = "https://api.rotko.net")]
+        api: String,
+        /// Rotko API bearer token (or set `ROTKO_API_TOKEN`).
+        #[arg(long)]
+        token: Option<String>,
+        /// Worker vCPU count (1, 2, 4, or 8).
+        #[arg(long, default_value_t = 1)]
+        vcpu: u32,
+        /// Worker memory in GiB.
+        #[arg(long, default_value_t = 2)]
+        ram_gb: u32,
+        /// Expected 64-hex `dm-verity` root hash pin (defaults to worker-measured-latest.json).
+        #[arg(long)]
+        roothash: Option<String>,
+        /// Optional remote command to execute instead of an interactive shell.
+        #[arg(long)]
+        exec: Option<String>,
+    },
 }
 
 /// `gamb module …`: the module inspection commands.
@@ -435,25 +531,137 @@ mod tests {
     #[test]
     fn login_variants() {
         match parse(&["login"]).command {
-            Some(Command::Login { manual, browser }) => {
+            Some(Command::Login {
+                provider,
+                url,
+                manual,
+                browser,
+                status,
+            }) => {
+                assert!(provider.is_none());
+                assert!(url.is_none());
                 assert!(!manual);
                 assert!(!browser);
+                assert!(!status);
             }
             other => panic!("expected Login, got {other:?}"),
         }
+        match parse(&["login", "openrouter"]).command {
+            Some(Command::Login {
+                provider,
+                url,
+                manual,
+                browser,
+                status,
+            }) => {
+                assert_eq!(provider.as_deref(), Some("openrouter"));
+                assert!(url.is_none());
+                assert!(!manual);
+                assert!(!browser);
+                assert!(!status);
+            }
+            other => panic!("expected Login, got {other:?}"),
+        }
+        match parse(&["login", "tee", "https://example.tee.rotko.net"]).command {
+            Some(Command::Login {
+                provider,
+                url,
+                ..
+            }) => {
+                assert_eq!(provider.as_deref(), Some("tee"));
+                assert_eq!(url.as_deref(), Some("https://example.tee.rotko.net"));
+            }
+            other => panic!("expected Login tee, got {other:?}"),
+        }
         match parse(&["login", "--manual"]).command {
-            Some(Command::Login { manual, browser }) => {
+            Some(Command::Login {
+                manual,
+                browser,
+                status,
+                ..
+            }) => {
                 assert!(manual);
                 assert!(!browser);
+                assert!(!status);
             }
             other => panic!("expected Login, got {other:?}"),
         }
         match parse(&["login", "--browser"]).command {
-            Some(Command::Login { manual, browser }) => {
+            Some(Command::Login {
+                manual,
+                browser,
+                status,
+                ..
+            }) => {
                 assert!(!manual);
                 assert!(browser);
+                assert!(!status);
             }
             other => panic!("expected Login, got {other:?}"),
+        }
+        match parse(&["login", "--status"]).command {
+            Some(Command::Login { status, .. }) => assert!(status),
+            other => panic!("expected Login --status, got {other:?}"),
+        }
+        match parse(&["logout", "venice"]).command {
+            Some(Command::Logout { provider, all }) => {
+                assert_eq!(provider.as_deref(), Some("venice"));
+                assert!(!all);
+            }
+            other => panic!("expected Logout, got {other:?}"),
+        }
+        match parse(&["logout", "--all"]).command {
+            Some(Command::Logout { provider, all }) => {
+                assert!(provider.is_none());
+                assert!(all);
+            }
+            other => panic!("expected Logout --all, got {other:?}"),
+        }
+        match parse(&[
+            "worker",
+            "connect",
+            "https://w1.tee.rotko.net:8444",
+            "--roothash",
+            "abcd",
+            "--exec",
+            "ls",
+        ])
+        .command
+        {
+            Some(Command::Worker {
+                cmd:
+                    WorkerCmd::Connect {
+                        url,
+                        roothash,
+                        exec,
+                    },
+            }) => {
+                assert_eq!(url, "https://w1.tee.rotko.net:8444");
+                assert_eq!(roothash.as_deref(), Some("abcd"));
+                assert_eq!(exec.as_deref(), Some("ls"));
+            }
+            other => panic!("expected Worker Connect, got {other:?}"),
+        }
+        match parse(&["worker", "spawn", "--vcpu", "2", "--exec", "uname -a"]).command {
+            Some(Command::Worker {
+                cmd:
+                    WorkerCmd::Spawn {
+                        api,
+                        token,
+                        vcpu,
+                        ram_gb,
+                        roothash,
+                        exec,
+                    },
+            }) => {
+                assert_eq!(api, "https://api.rotko.net");
+                assert!(token.is_none());
+                assert_eq!(vcpu, 2);
+                assert_eq!(ram_gb, 2);
+                assert!(roothash.is_none());
+                assert_eq!(exec.as_deref(), Some("uname -a"));
+            }
+            other => panic!("expected Worker Spawn, got {other:?}"),
         }
     }
 
@@ -531,7 +739,7 @@ mod tests {
 
     #[test]
     fn logout_and_doctor_are_subcommands() {
-        assert!(matches!(parse(&["logout"]).command, Some(Command::Logout)));
+        assert!(matches!(parse(&["logout"]).command, Some(Command::Logout { .. })));
         assert!(matches!(parse(&["doctor"]).command, Some(Command::Doctor)));
     }
 
@@ -801,5 +1009,23 @@ mod tests {
             try_parse(&["--help"]).unwrap_err().kind(),
             ErrorKind::DisplayHelp
         );
+    }
+
+    #[test]
+    fn pool_flag_parses_comma_separated_specs() {
+        let cli = parse(&["--pool", "local,claude,openai:gpt-4.1,gemini"]);
+        assert_eq!(
+            cli.pool,
+            vec!["local", "claude", "openai:gpt-4.1", "gemini"]
+        );
+        assert!(parse(&[]).pool.is_empty());
+    }
+
+    #[test]
+    fn feedback_command_parses() {
+        assert!(matches!(
+            parse(&["feedback", "crash on exit", "--kind", "bug", "--severity", "high"]).command,
+            Some(Command::Feedback { .. })
+        ));
     }
 }

@@ -17,10 +17,12 @@
 //!   --engine <engine>  → agent loop: `builtin` or a wasm engine manifest,
 //!                        imported exactly like the GUI's engine selector.
 
+mod auth;
 mod cli;
 mod doctor;
 mod headless;
 mod history;
+mod feedback;
 mod licenses;
 mod logger;
 mod module;
@@ -32,6 +34,7 @@ mod topup;
 mod tui;
 mod update;
 mod web_search;
+mod worker;
 
 pub(crate) mod build_constants {
     include!(concat!(env!("OUT_DIR"), "/build_constants.rs"));
@@ -48,7 +51,7 @@ use sakanacode_core::project_config::{global_config_path, load_runtime_section};
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::{model_catalog, providers};
 
-use cli::{Cli, Command, ModuleCmd};
+use cli::{Cli, Command, ModuleCmd, WorkerCmd};
 
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
@@ -80,14 +83,95 @@ async fn run(args: Cli) -> Result<()> {
             .and_then(|config| config.web_search)
             .unwrap_or(true);
     let saved = prefs::load();
-    let (model, effort, model_named) = resolve_model(
+    let pool_cfg = sakanacode_core::project_config::PoolConfig::load_global();
+    let has_non_empty_env = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    };
+    let has_generic_env = has_non_empty_env("GAMB_BASE_URL")
+        || has_non_empty_env("SAKANA_BASE_URL")
+        || has_non_empty_env("GAMB_API_KEY")
+        || has_non_empty_env("SAKANA_API_KEY");
+    let model_ref = args
+        .model
+        .as_deref()
+        .and_then(providers::ModelRef::parse);
+    let pool: Vec<String> = if !args.pool.is_empty() {
+        args.pool
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else if args.provider.is_some() || model_ref.is_some() || has_generic_env {
+        Vec::new()
+    } else if !saved.pool.is_empty() {
+        saved.pool.clone()
+    } else {
+        pool_cfg.order.clone()
+    };
+    let provider = if let Some(raw) = args.provider.as_deref() {
+        Some(auth::resolve_alias(raw).to_owned())
+    } else if let Some(ref mr) = model_ref {
+        Some(mr.provider.clone())
+    } else if has_generic_env {
+        None
+    } else if !pool.is_empty() {
+        pool.iter()
+            .find_map(|spec| {
+                let (p, _, _) = spawn::resolve_pool_entry(spec, &saved).ok()?;
+                let ready = p.is_loopback()
+                    || p.api_key_from_env().is_some()
+                    || sakanacode_core::credentials::load_provider_api_key(&p.id).is_some();
+                ready.then_some(p.id)
+            })
+            .or_else(|| {
+                pool.first()
+                    .and_then(|spec| spawn::resolve_pool_entry(spec, &saved).ok().map(|(p, _, _)| p.id))
+            })
+    } else if let Some(id) = saved
+        .provider
+        .as_deref()
+        .filter(|id| providers::by_id(id).is_some())
+    {
+        Some(id.to_owned())
+    } else if has_non_empty_env("GAMB_LOCAL_BASE_URL") {
+        Some("local".to_owned())
+    } else {
+        providers::all()
+            .into_iter()
+            .find(|p| {
+                !p.is_loopback()
+                    && (p.api_key_from_env().is_some()
+                        || sakanacode_core::credentials::load_provider_api_key(&p.id).is_some())
+            })
+            .map(|p| p.id)
+    };
+    let effective_provider = provider
+        .as_deref()
+        .and_then(providers::by_id)
+        .unwrap_or_else(|| providers::active().clone());
+    model_catalog::select_provider(&effective_provider.id);
+    let (saved_model, saved_effort) = saved.model_for(provider.as_deref());
+    let default_model = effective_provider
+        .default_model()
+        .unwrap_or(if effective_provider.is_loopback() {
+            "local"
+        } else {
+            DEFAULT_MODEL
+        });
+    let flag_model = model_ref
+        .as_ref()
+        .map(|mr| mr.model.clone())
+        .or_else(|| args.model.clone());
+    let (model, effort, model_named) = resolve_model_for(
         [
-            args.model.clone(),
+            flag_model,
             sakanacode_core::constants::envkey::var_fallback(
                 sakanacode_core::constants::envkey::MODEL,
                 sakanacode_core::constants::envkey::LEGACY_MODEL,
             ),
-            saved.model,
+            saved_model,
         ],
         [
             args.effort.clone().filter(|e| !e.is_empty()),
@@ -95,9 +179,11 @@ async fn run(args: Cli) -> Result<()> {
                 sakanacode_core::constants::envkey::REASONING_EFFORT,
                 sakanacode_core::constants::envkey::LEGACY_REASONING_EFFORT,
             ),
-            saved.reasoning_effort.filter(|e| !e.trim().is_empty()),
+            saved_effort.filter(|e| !e.trim().is_empty()),
         ],
         &model_catalog::model_ids(),
+        default_model,
+        Some(&effective_provider.id),
     );
     let harness = match args.harness.as_deref() {
         Some(raw) => sakanacode_core::harness::HarnessProfile::parse(raw).ok_or_else(|| {
@@ -113,8 +199,11 @@ async fn run(args: Cli) -> Result<()> {
         model_named,
         effort,
         web_search,
-        provider: args.provider.clone(),
+        provider,
         harness,
+        pool,
+        pool_rate_limit_cooldown_secs: pool_cfg.rate_limit_cooldown_secs,
+        pool_quota_cooldown_secs: pool_cfg.quota_cooldown_secs,
     };
 
     // `-C/--cwd`: the workspace subcommands report on (and, later, the
@@ -158,50 +247,87 @@ async fn run(args: Cli) -> Result<()> {
             )
             .await
         }
-        Some(Command::Login { manual, browser }) => {
-            // OpenRouter 1-click browser PKCE login when `--provider openrouter`.
-            if args
-                .provider
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case("openrouter"))
-                && !manual
-            {
-                let console = providers::by_id("openrouter")
-                    .and_then(|p| p.openrouter_console_url().map(str::to_owned))
-                    .unwrap_or_else(|| "https://openrouter.ai".to_owned());
-                let key =
-                    sakanacode_core::login::openrouter_pkce_login(&console, !browser_unavailable() || browser)
-                        .await?;
-                let store = sakanacode_core::credentials::store_api_key(&key)?;
-                eprintln!("OpenRouter connected. Key saved to {store}.");
-                return Ok(());
-            }
-            // Browser flow by default; paste-a-key on `--manual`, when the
-            // provider has no browser flow, or when no local browser can reach
-            // this host and `--browser` does not force it.
-            let no_browser_flow =
-                !manual && !browser && providers::active().sakana_console_url().is_none();
-            let no_browser_here = !manual && !browser && !no_browser_flow && browser_unavailable();
-            if no_browser_here {
-                eprintln!(
-                    "No local browser here (SSH session or no display); using the paste-a-key flow.\n\
-                     Pass `--browser` to use the browser flow anyway.\n"
-                );
-            }
-            let extra =
-                sakanacode_core::login::login(manual || no_browser_flow || no_browser_here).await?;
-            if let Some(credit) = promotion_credit::PromotionCredit::from_callback(&extra) {
-                eprintln!("{}", credit.grant_message(&jiff::tz::TimeZone::system()));
-            }
-            Ok(())
+        Some(Command::Login {
+            provider,
+            url,
+            manual,
+            browser,
+            status,
+        }) => {
+            auth::run_login(
+                provider.as_deref(),
+                url.as_deref(),
+                args.provider.as_deref(),
+                manual,
+                browser,
+                status,
+                browser_unavailable(),
+            )
+            .await
         }
-        Some(Command::Logout) => logout(),
+        Some(Command::Logout { provider, all }) => {
+            auth::run_logout(provider.as_deref(), args.provider.as_deref(), all)
+        }
         Some(Command::Topup {
             service,
             zec,
             link,
             no_open,
         }) => topup::run(service.as_deref(), zec, link.as_deref(), no_open).await,
+        Some(Command::Worker { cmd }) => match cmd {
+            WorkerCmd::Connect {
+                url,
+                roothash,
+                exec,
+            } => worker::connect(&url, roothash.as_deref(), exec.as_deref()).await,
+            WorkerCmd::Spawn {
+                api,
+                token,
+                vcpu,
+                ram_gb,
+                roothash,
+                exec,
+            } => {
+                worker::spawn(
+                    &api,
+                    token.as_deref(),
+                    vcpu,
+                    ram_gb,
+                    roothash.as_deref(),
+                    exec.as_deref(),
+                )
+                .await
+            }
+        },
+        Some(Command::Feedback {
+            message,
+            kind,
+            severity,
+            app,
+            repo,
+            repro,
+            contact,
+            no_diagnostics,
+            server,
+            app_token,
+        }) => {
+            feedback::run_feedback(
+                &message,
+                kind,
+                severity,
+                app.as_deref(),
+                repo.as_deref(),
+                repro.as_deref(),
+                contact.as_deref(),
+                no_diagnostics,
+                server.as_deref(),
+                app_token.as_deref(),
+                &client,
+                &cwd,
+                args.json,
+            )
+            .await
+        }
         Some(Command::Module { cmd }) => match cmd {
             ModuleCmd::List { verbose } => module::list(&cwd, verbose, args.json),
             ModuleCmd::Check { manifest } => module::check(&cwd, &manifest),
@@ -275,7 +401,11 @@ async fn run(args: Cli) -> Result<()> {
 fn open_store(json: bool) -> Arc<SessionStore> {
     let store = SessionStore::default_path()
         .ok_or_else(|| anyhow::anyhow!("no home folder for $GAMB_HOME"))
-        .and_then(|path| SessionStore::open(&path))
+        .and_then(|path| {
+            let store = SessionStore::open(&path)?;
+            store.import_legacy_default(&path);
+            Ok(store)
+        })
         .unwrap_or_else(|e| {
             log::warn!("session index unavailable: {e:#}");
             if !json {
@@ -351,24 +481,16 @@ fn no_local_browser(linux: bool, is_set: impl Fn(&str) -> bool) -> bool {
         || (linux && !is_set("DISPLAY") && !is_set("WAYLAND_DISPLAY"))
 }
 
-fn logout() -> Result<()> {
-    if sakanacode_core::credentials::delete_api_key()? {
-        eprintln!("Logged out. Key removed from this machine.");
-        if let Some(console) = providers::active().sakana_console_url() {
-            eprintln!("To revoke the key server-side, delete it at {console}/api-keys");
-        }
-    } else {
-        eprintln!("Not logged in.");
-    }
-    Ok(())
-}
-
 /// The model for a run that neither the flag nor the environment names: the
-/// saved `/model` pick, else the built-in default, each only while `listed`
-/// offers it or is empty; else that list's first entry.
-pub(crate) fn unnamed_model(saved: Option<&str>, listed: &[String]) -> String {
+/// saved `/model` pick, else `default_model`, each only while `listed` offers
+/// it or is empty; else that list's first entry.
+pub(crate) fn unnamed_model_for(
+    saved: Option<&str>,
+    listed: &[String],
+    default_model: &str,
+) -> String {
     let offered = |m: &&str| listed.is_empty() || listed.iter().any(|l| l == m);
-    let model = [saved, Some(DEFAULT_MODEL)]
+    let model = [saved, Some(default_model)]
         .into_iter()
         .flatten()
         .find(offered);
@@ -376,15 +498,18 @@ pub(crate) fn unnamed_model(saved: Option<&str>, listed: &[String]) -> String {
     model.unwrap_or_else(|| &listed[0]).to_string()
 }
 
-/// The model, its reasoning effort, and whether the flag or the environment
-/// named the model. Each comes from the first of the flag, the environment
-/// and the saved `/model` pick to name one. No model falls back to
-/// [`unnamed_model`] over `listed`, the cached model list; no effort to the
-/// model's first offered level.
-fn resolve_model(
+/// The model for a run using the global `DEFAULT_MODEL`.
+pub(crate) fn unnamed_model(saved: Option<&str>, listed: &[String]) -> String {
+    unnamed_model_for(saved, listed, DEFAULT_MODEL)
+}
+
+/// Resolve model and effort for a specific provider and fallback default model.
+fn resolve_model_for(
     model: [Option<String>; 3],
     effort: [Option<String>; 3],
     listed: &[String],
+    default_model: &str,
+    provider_id: Option<&str>,
 ) -> (String, Option<String>, bool) {
     let [flag, env, saved] = model.map(|m| m.filter(|m| !m.trim().is_empty()));
     let named = flag.or(env);
@@ -392,8 +517,8 @@ fn resolve_model(
     // The cached list can be older than the saved pick, so it never drops one.
     let model = named
         .or(saved)
-        .unwrap_or_else(|| unnamed_model(None, listed));
-    let offered = model_catalog::reasoning_efforts(&model);
+        .unwrap_or_else(|| unnamed_model_for(None, listed, default_model));
+    let offered = model_catalog::reasoning_efforts_for(provider_id, &model);
     let effort = effort.into_iter().flatten().find(|e| !e.trim().is_empty());
     // An effort the model doesn't accept would fail every request, as a saved
     // pick can after switching providers; drop it for the model's first level.
@@ -411,6 +536,17 @@ fn resolve_model(
     // Always explicit: `None` only for a model that offers no efforts.
     let effort = effort.or_else(|| offered.first().cloned());
     (model, effort, model_named)
+}
+
+/// The model, its reasoning effort, and whether the flag or the environment
+/// named the model, using `DEFAULT_MODEL` and the active provider.
+#[cfg(test)]
+fn resolve_model(
+    model: [Option<String>; 3],
+    effort: [Option<String>; 3],
+    listed: &[String],
+) -> (String, Option<String>, bool) {
+    resolve_model_for(model, effort, listed, DEFAULT_MODEL, None)
 }
 
 #[cfg(test)]

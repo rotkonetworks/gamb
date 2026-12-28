@@ -21,7 +21,9 @@ use crate::providers;
 #[cfg(target_os = "linux")]
 pub use linux::warning;
 #[cfg(target_os = "linux")]
-use linux::{confine, name};
+use linux::name;
+#[cfg(all(target_os = "linux", test))]
+use linux::confine;
 #[cfg(target_os = "macos")]
 use macos::confine;
 #[cfg(target_os = "windows")]

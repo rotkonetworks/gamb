@@ -69,8 +69,16 @@ fn vault_path_for_write() -> Option<PathBuf> {
 }
 
 /// The pre-rebrand vault, when it still exists at a different location than
-/// the current one.
+/// the current one and neither `GAMB_HOME` nor `SAKANA_HOME` redirects it.
 fn legacy_vault_path() -> Option<PathBuf> {
+    if crate::constants::envkey::var_fallback(
+        crate::constants::envkey::HOME,
+        crate::constants::envkey::LEGACY_HOME,
+    )
+    .is_some()
+    {
+        return None;
+    }
     let current = vault_path()?;
     let home = std::env::home_dir()?;
     let legacy = home.join(crate::constants::path::LEGACY_SAKANA_DIR)
@@ -82,6 +90,7 @@ fn get_at(path: &Path, qualified: &str) -> Option<String> {
     read(path).remove(qualified)
 }
 
+#[cfg(test)]
 fn set_at(path: &Path, qualified: &str, value: &str) -> Result<()> {
     let mut map = read(path);
     map.insert(qualified.to_owned(), value.to_owned());

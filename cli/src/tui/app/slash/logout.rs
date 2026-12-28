@@ -12,17 +12,26 @@ use super::App;
 /// not the vanished alt screen. Touches the real credential vault, so no test
 /// drives this path.
 pub(super) fn run(app: &mut App, _args: &str) {
-    match sakanacode_core::credentials::delete_api_key() {
+    let provider_id = app.provider().map(str::to_owned);
+    let provider = provider_id
+        .as_deref()
+        .and_then(sakanacode_core::providers::by_id)
+        .unwrap_or_else(|| sakanacode_core::providers::active().clone());
+    let deleted = match provider_id.as_deref() {
+        Some(id) => sakanacode_core::credentials::delete_provider_api_key(id),
+        None => sakanacode_core::credentials::delete_api_key(),
+    };
+    match deleted {
         Ok(true) => {
             app.should_quit = true;
             app.exit_notes
                 .push("Logged out. Key removed from this machine.".to_string());
-            if let Some(console) = sakanacode_core::providers::active().sakana_console_url() {
+            if let Some(url) = provider.api_key_url.as_deref() {
                 app.exit_notes.push(format!(
-                    "To revoke the key server-side, delete it at {console}/api-keys"
+                    "To revoke the key server-side, manage it at {url}"
                 ));
             }
-            if let Some(note) = env_key_note() {
+            if let Some(note) = env_key_note(provider_id.as_deref()) {
                 app.exit_notes.push(note);
             }
         }

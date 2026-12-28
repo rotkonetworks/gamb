@@ -48,6 +48,7 @@ pub mod bus_tail;
 pub mod fleet;
 pub mod fleet_scheduler;
 pub mod memory_index;
+pub mod plastic_memory;
 pub mod effect_journal;
 pub mod gatelog;
 pub mod harness;

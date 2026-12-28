@@ -109,6 +109,7 @@ pub(crate) fn repair_tool_call_arguments(raw: &str) -> Option<String> {
 }
 
 /// Terse feedback message returned when a tool call's JSON arguments cannot be repaired.
+#[allow(dead_code)]
 pub(crate) fn malformed_args_retry_hint(raw: &str) -> String {
     let preview: String = raw.trim().chars().take(120).collect();
     format!("Invalid JSON tool arguments (could not repair): `{preview}`. Retry with valid JSON.")

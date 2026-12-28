@@ -300,6 +300,80 @@ impl RolesConfig {
     }
 }
 
+fn default_pool_rate_limit_cooldown_secs() -> u64 {
+    60
+}
+
+fn default_pool_quota_cooldown_secs() -> u64 {
+    900
+}
+
+/// Client-side `[runtime.pool]` configuration for multi-provider quota failover.
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PoolConfig {
+    #[serde(default)]
+    pub order: Vec<String>,
+    #[serde(default = "default_pool_rate_limit_cooldown_secs")]
+    pub rate_limit_cooldown_secs: u64,
+    #[serde(default = "default_pool_quota_cooldown_secs")]
+    pub quota_cooldown_secs: u64,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            rate_limit_cooldown_secs: default_pool_rate_limit_cooldown_secs(),
+            quota_cooldown_secs: default_pool_quota_cooldown_secs(),
+        }
+    }
+}
+
+impl PoolConfig {
+    /// Load from `path`; a missing file or section reads as empty defaults.
+    ///
+    /// # Errors
+    /// When the file exists but cannot be parsed.
+    pub fn load_from(path: &Path) -> Result<Self, ConfigError> {
+        Ok(load_runtime_section(path, "pool")?.unwrap_or_default())
+    }
+
+    /// Load from the user-level config; unreadable reads as default with a log.
+    #[must_use]
+    pub fn load_global() -> Self {
+        load_global_or_default("pool", Self::load_from)
+    }
+}
+
+/// Client-side `[runtime.tickets]` configuration for Rotko feedback & ticketing.
+#[derive(Debug, Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TicketsConfig {
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub app_token: Option<String>,
+    #[serde(default)]
+    pub agent_token: Option<String>,
+}
+
+impl TicketsConfig {
+    /// Load from `path`; a missing file or section reads as empty defaults.
+    ///
+    /// # Errors
+    /// When the file exists but cannot be parsed.
+    pub fn load_from(path: &Path) -> Result<Self, ConfigError> {
+        Ok(load_runtime_section(path, "tickets")?.unwrap_or_default())
+    }
+
+    /// Load from the user-level config; unreadable reads as default with a log.
+    #[must_use]
+    pub fn load_global() -> Self {
+        load_global_or_default("tickets", Self::load_from)
+    }
+}
+
 impl ShellConfig {
     /// Load from `path`; a missing file or section reads as default (`bash`).
     ///
@@ -357,6 +431,46 @@ impl ContextConfig {
     /// error; both mean "no override".
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         Ok(load_runtime_section(path, "context")?.unwrap_or_default())
+    }
+}
+
+/// `[runtime.plastic_memory]` in the user config: optional remote plastic
+/// memory server (e.g. `modgrad`'s `inkling_serve`).
+///
+/// ```toml
+/// [runtime.plastic_memory]
+/// enabled = true
+/// base_url = "http://127.0.0.1:8088"
+/// consolidate_on_compact = true
+/// ```
+#[derive(Debug, Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PlasticMemoryConfig {
+    /// Master switch for plastic-memory integration.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Server origin hosting `/v1/memory/*` (e.g. `http://127.0.0.1:8088`).
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// Queue and consolidate compaction notes on context compaction.
+    #[serde(default)]
+    pub consolidate_on_compact: bool,
+}
+
+impl PlasticMemoryConfig {
+    /// Load `[runtime.plastic_memory]` from `path`; missing file or section reads as default.
+    ///
+    /// # Errors
+    /// Returns an error when the file exists but cannot be parsed.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Ok(load_runtime_section(path, "plastic_memory")?.unwrap_or_default())
+    }
+
+    /// Persist `[runtime.plastic_memory]` to `path`, leaving sibling sections untouched.
+    ///
+    /// # Errors
+    /// Returns an error when the file cannot be read or written.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        save_runtime_section(path, "plastic_memory", self)
     }
 }
 
@@ -905,12 +1019,14 @@ enabled = true
         let cfg = RolesConfig {
             router: crate::providers::RoleRouter {
                 main: Some(crate::providers::RoleRoute {
+                    provider: None,
                     base_url: "http://127.0.0.1:8080/v1".into(),
                     model: "devstral-24b".into(),
                     api_key_env: None,
                     reasoning_effort: None,
                 }),
                 worker: Some(crate::providers::RoleRoute {
+                    provider: None,
                     base_url: "http://127.0.0.1:8081/v1".into(),
                     model: "qwen3-8b".into(),
                     api_key_env: None,
@@ -929,5 +1045,60 @@ enabled = true
             loaded.resolve(crate::providers::ModelRole::Critic).map(|r| r.model.as_str()),
             Some("devstral-24b")
         );
+    }
+
+    #[test]
+    fn plastic_memory_config_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let cfg = PlasticMemoryConfig {
+            enabled: true,
+            base_url: Some("http://127.0.0.1:8088".to_owned()),
+            consolidate_on_compact: true,
+        };
+        cfg.save(&path).unwrap();
+        let loaded = PlasticMemoryConfig::load(&path).unwrap();
+        assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn pool_config_parses_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(PoolConfig::load_from(&path).unwrap(), PoolConfig::default());
+
+        std::fs::write(
+            &path,
+            "[runtime.pool]\norder = [\"local\", \"anthropic\", \"openai\", \"gemini\"]\nrate_limit_cooldown_secs = 30\n",
+        )
+        .unwrap();
+        let loaded = PoolConfig::load_from(&path).unwrap();
+        assert_eq!(
+            loaded.order,
+            vec!["local", "anthropic", "openai", "gemini"]
+        );
+        assert_eq!(loaded.rate_limit_cooldown_secs, 30);
+        assert_eq!(loaded.quota_cooldown_secs, 900);
+    }
+
+    #[test]
+    fn tickets_config_round_trips_and_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(
+            TicketsConfig::load_from(&path).unwrap(),
+            TicketsConfig::default()
+        );
+
+        std::fs::write(
+            &path,
+            "[runtime.tickets]\nendpoint = \"https://tickets.rotko.net\"\napp = \"zafu\"\napp_token = \"tok_app\"\n",
+        )
+        .unwrap();
+        let loaded = TicketsConfig::load_from(&path).unwrap();
+        assert_eq!(loaded.endpoint.as_deref(), Some("https://tickets.rotko.net"));
+        assert_eq!(loaded.app.as_deref(), Some("zafu"));
+        assert_eq!(loaded.app_token.as_deref(), Some("tok_app"));
+        assert_eq!(loaded.agent_token, None);
     }
 }

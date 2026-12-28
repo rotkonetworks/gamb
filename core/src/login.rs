@@ -312,57 +312,82 @@ pub fn pkce_pair() -> (String, String) {
     (verifier, challenge)
 }
 
+/// Split OpenRouter PKCE browser OAuth session for TUI and CLI callers.
+pub struct OpenRouterPkceLogin {
+    pub url: String,
+    console_url: String,
+    verifier: String,
+    listener: TcpListener,
+}
+
+impl OpenRouterPkceLogin {
+    /// Bind a loopback callback listener and build the OpenRouter auth URL.
+    pub async fn start(console_url: &str) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("bind loopback for OpenRouter PKCE")?;
+        let port = listener.local_addr()?.port();
+        let callback_url = format!("http://127.0.0.1:{port}/callback");
+        let (verifier, challenge) = pkce_pair();
+        let console_url = console_url.trim_end_matches('/').to_owned();
+        let url = format!(
+            "{console_url}/auth?callback_url={}&code_challenge={}&code_challenge_method=S256",
+            percent_encode(&callback_url),
+            percent_encode(&challenge),
+        );
+        Ok(Self {
+            url,
+            console_url,
+            verifier,
+            listener,
+        })
+    }
+
+    /// Wait for the loopback callback and exchange the code for an API key.
+    pub async fn finish(self) -> Result<String> {
+        let code = tokio::time::timeout(LOGIN_TIMEOUT, wait_for_pkce_code(self.listener))
+            .await
+            .context("OpenRouter PKCE login timed out after 5 minutes")??;
+
+        let exchange_url = format!("{}/api/v1/auth/keys", self.console_url);
+        let resp = reqwest::Client::new()
+            .post(&exchange_url)
+            .json(&serde_json::json!({
+                "code": code,
+                "code_verifier": self.verifier,
+                "code_challenge_method": "S256",
+            }))
+            .send()
+            .await
+            .context("exchange OpenRouter PKCE code")?;
+        let status = resp.status();
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .context("decode OpenRouter PKCE key response")?;
+        if !status.is_success() {
+            anyhow::bail!("OpenRouter key exchange failed ({status}): {body}");
+        }
+        body.get("key")
+            .and_then(serde_json::Value::as_str)
+            .filter(|k| !k.trim().is_empty())
+            .map(str::to_owned)
+            .context("OpenRouter PKCE response missing `key`")
+    }
+}
+
 /// Run OpenRouter's 1-click browser PKCE OAuth flow and return the issued API key.
 ///
 /// Opens `https://openrouter.ai/auth?callback_url=...&code_challenge=...&code_challenge_method=S256`,
 /// captures `?code=...` on a loopback listener, and exchanges it at
 /// `POST https://openrouter.ai/api/v1/auth/keys`.
 pub async fn openrouter_pkce_login(console_url: &str, open_in_browser: bool) -> Result<String> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind loopback for OpenRouter PKCE")?;
-    let port = listener.local_addr()?.port();
-    let callback_url = format!("http://127.0.0.1:{port}/callback");
-    let (verifier, challenge) = pkce_pair();
-    let auth_url = format!(
-        "{}/auth?callback_url={}&code_challenge={}&code_challenge_method=S256",
-        console_url.trim_end_matches('/'),
-        percent_encode(&callback_url),
-        percent_encode(&challenge),
-    );
-    eprintln!("Open this URL to authorize OpenRouter:\n\n  {auth_url}\n");
+    let session = OpenRouterPkceLogin::start(console_url).await?;
+    eprintln!("Open this URL to authorize OpenRouter:\n\n  {}\n", session.url);
     if open_in_browser {
-        open_browser(&auth_url);
+        open_browser(&session.url);
     }
-
-    let code = tokio::time::timeout(LOGIN_TIMEOUT, wait_for_pkce_code(listener))
-        .await
-        .context("OpenRouter PKCE login timed out after 5 minutes")??;
-
-    let exchange_url = format!("{}/api/v1/auth/keys", console_url.trim_end_matches('/'));
-    let resp = reqwest::Client::new()
-        .post(&exchange_url)
-        .json(&serde_json::json!({
-            "code": code,
-            "code_verifier": verifier,
-            "code_challenge_method": "S256",
-        }))
-        .send()
-        .await
-        .context("exchange OpenRouter PKCE code")?;
-    let status = resp.status();
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .context("decode OpenRouter PKCE key response")?;
-    if !status.is_success() {
-        anyhow::bail!("OpenRouter key exchange failed ({status}): {body}");
-    }
-    body.get("key")
-        .and_then(serde_json::Value::as_str)
-        .filter(|k| !k.trim().is_empty())
-        .map(str::to_owned)
-        .context("OpenRouter PKCE response missing `key`")
+    session.finish().await
 }
 
 async fn wait_for_pkce_code(listener: TcpListener) -> Result<String> {

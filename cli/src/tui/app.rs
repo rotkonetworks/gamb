@@ -63,6 +63,12 @@ pub enum Request {
     Restart,
     /// Run the sign-in picker, which takes the whole screen.
     Login,
+    /// Switch active provider live (running onboarding if no key is stored).
+    SwitchProvider(String),
+    /// Configure or disable the multi-provider failover pool (`/pool`).
+    SetPool(Vec<String>),
+    /// Submit a user feedback/bug ticket (`/feedback`).
+    Feedback(String),
     /// Hard-wipe the terminal and start a new chat (`/clear`).
     Clear,
     /// Run the session selector, which takes the whole screen.
@@ -107,6 +113,12 @@ pub struct App {
     /// Whether the provider's web-search tool rides each request (shown in
     /// the status line when off).
     web_search: bool,
+    /// Selected provider id from `providers.json`, if explicit or chosen via onboarding.
+    provider: Option<String>,
+    /// Multi-provider quota failover pool order (empty means single-provider mode).
+    pool: Vec<String>,
+    pool_rate_limit_cooldown_secs: u64,
+    pool_quota_cooldown_secs: u64,
     /// The session id (shown, shortened, by `/status`).
     session_id: String,
     /// Whether the session has a user turn on record, which is what `resume`
@@ -205,6 +217,10 @@ impl App {
             model_named,
             effort,
             web_search,
+            provider,
+            pool,
+            pool_rate_limit_cooldown_secs,
+            pool_quota_cooldown_secs,
             ..
         } = client;
         let recent_sessions = session_picker::recent(&store, &cwd, &session_id);
@@ -214,6 +230,10 @@ impl App {
             model_named,
             effort,
             web_search,
+            provider,
+            pool,
+            pool_rate_limit_cooldown_secs,
+            pool_quota_cooldown_secs,
             session_id,
             has_turns: false,
             allow_network,
@@ -260,7 +280,12 @@ impl App {
             return;
         }
         if !self.model_named {
-            self.model_due = Some(crate::unnamed_model(saved, &models));
+            self.model_due = Some(if self.provider.is_some() {
+                let default_model = self.default_model_for_provider();
+                crate::unnamed_model_for(saved, &models, &default_model)
+            } else {
+                crate::unnamed_model(saved, &models)
+            });
         } else if !models.contains(&self.model) {
             self.note(format!(
                 "· {} is no longer available — run /model to pick another",
@@ -269,6 +294,26 @@ impl App {
         }
         self.known_models = Some(models);
         self.follow_model_list();
+    }
+
+    /// Default model id for the active provider (`"local"` for loopback endpoints
+    /// without an explicit `default_model`).
+    pub fn default_model_for_provider(&self) -> String {
+        let provider = self
+            .provider
+            .as_deref()
+            .and_then(providers::by_id)
+            .unwrap_or_else(|| providers::active().clone());
+        provider
+            .default_model()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if provider.is_loopback() {
+                    "local".to_owned()
+                } else {
+                    sakanacode_core::client::DEFAULT_MODEL.to_owned()
+                }
+            })
     }
 
     /// Move an idle session to the model the discovered list gave it.
@@ -283,7 +328,7 @@ impl App {
         if !self.known_models.as_ref().is_some_and(listed) {
             self.note(format!("· {} is no longer available", self.model));
         }
-        let offered = model_catalog::reasoning_efforts(&model);
+        let offered = model_catalog::reasoning_efforts_for(self.provider.as_deref(), &model);
         let effort = self.effort.take().filter(|e| offered.contains(e));
         self.switch_model(model, effort.or_else(|| offered.first().cloned()));
     }
@@ -336,9 +381,42 @@ impl App {
             model_named: self.model_named,
             effort: self.effort.clone(),
             web_search: self.web_search,
-            provider: None,
+            provider: self.provider.clone(),
             harness: crate::spawn::active_harness(),
+            pool: self.pool.clone(),
+            pool_rate_limit_cooldown_secs: self.pool_rate_limit_cooldown_secs,
+            pool_quota_cooldown_secs: self.pool_quota_cooldown_secs,
         }
+    }
+
+    /// Active multi-provider failover pool specs.
+    pub fn pool(&self) -> &[String] {
+        &self.pool
+    }
+
+    /// Replace the active multi-provider failover pool specs.
+    pub fn set_pool(&mut self, pool: Vec<String>) {
+        self.pool = pool;
+    }
+
+    /// The selected provider id, if any.
+    pub fn provider(&self) -> Option<&str> {
+        self.provider.as_deref()
+    }
+
+    /// Switch the app to a new provider and clear cached model state from the old one.
+    pub fn apply_provider_change(
+        &mut self,
+        provider_id: String,
+        model: String,
+        effort: Option<String>,
+    ) {
+        self.provider = Some(provider_id);
+        self.model = model;
+        self.effort = effort;
+        self.model_named = false;
+        self.known_models = None;
+        self.model_due = None;
     }
 
     /// Point the app at the submitter of a freshly respawned session.
@@ -512,11 +590,14 @@ pub fn workspace_label(cwd: &std::path::Path) -> String {
     cwd_label(cwd)
 }
 
-/// A notice when an environment key shadows the stored key: `HttpClient::from_env`
-/// prefers `SAKANA_API_KEY` over the stored key, so login and logout do not change
+/// A notice when an environment key shadows the stored key: the provider's env
+/// var takes precedence over the stored key, so login and logout do not change
 /// what sessions actually use until it is unset.
-pub fn env_key_note() -> Option<String> {
-    providers::active().api_key_from_env().map(|_| {
+pub fn env_key_note(provider_id: Option<&str>) -> Option<String> {
+    let provider = provider_id
+        .and_then(providers::by_id)
+        .unwrap_or_else(|| providers::active().clone());
+    provider.api_key_from_env().map(|_| {
         "Note: the environment variable for the API key is set and takes precedence over the stored key".to_string()
     })
 }
@@ -606,6 +687,9 @@ pub(crate) mod test_support {
                 web_search: true,
                 provider: None,
                 harness: sakanacode_core::harness::HarnessProfile::Gamb,
+                pool: Vec::new(),
+                pool_rate_limit_cooldown_secs: 60,
+                pool_quota_cooldown_secs: 900,
             },
             Arc::new(SessionStore::in_memory()),
         )

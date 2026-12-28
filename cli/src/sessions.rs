@@ -154,6 +154,9 @@ pub fn fork_session(store: &SessionStore, cwd: &Path, source_id: &str) -> Result
         // Renamed into place once whole: another process listing sessions
         // indexes any `.jsonl` it finds, and never reads one twice.
         let path = session_file_path(cwd, &id);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let partial = path.with_extension("partial");
         let mut file = BufWriter::new(File::create(&partial)?);
         for record in &history {
@@ -228,9 +231,10 @@ pub(crate) mod fixture {
         (cwd, id)
     }
 
-    /// Write one transcript into `cwd` under `id`.
+    /// Write one transcript into `cwd/.gamb/sessions/` under `id` so unit
+    /// tests stay isolated inside their scratch dir regardless of `GAMB_HOME`.
     pub(crate) fn write(cwd: &std::path::Path, id: &str, lines: &[String]) {
-        let path = sakanacode_core::transcript::session_file_path(cwd, id);
+        let path = cwd.join(".gamb").join("sessions").join(format!("{id}.jsonl"));
         std::fs::create_dir_all(path.parent().expect("a sessions dir")).unwrap();
         std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
     }
@@ -409,8 +413,18 @@ mod tests {
         assert_eq!(sessions[0].transcript.id, fork, "the fork is the newest");
         assert_eq!(sessions[0].label(), "fix the flaky test (fork)");
         assert_eq!(store.get(&fork).unwrap().unwrap().turns, 1);
-        let transcripts = std::fs::read_dir(transcript::sessions_dir(&cwd)).unwrap();
-        assert_eq!(transcripts.count(), 2, "nothing half-written is left");
+        let count: usize = transcript::sessions_dirs(&cwd)
+            .into_iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flat_map(|entries| entries.filter_map(Result::ok))
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "jsonl")
+            })
+            .count();
+        assert_eq!(count, 2, "nothing half-written is left");
 
         let _ = std::fs::remove_dir_all(&cwd);
     }

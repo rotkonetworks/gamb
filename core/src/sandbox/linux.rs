@@ -129,6 +129,7 @@ pub fn name(policy: &Policy) -> anyhow::Result<String> {
 }
 
 /// `program` confined to `policy`, started in `cwd`.
+#[allow(dead_code)]
 pub fn confine(
     policy: &Policy,
     home: Option<&Path>,

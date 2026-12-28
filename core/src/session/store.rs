@@ -18,6 +18,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use rusqlite_migration::{Migrations, M};
 
 use crate::agent::UiKind;
+use crate::constants::path::LEGACY_SAKANA_DIR;
 use crate::constants::path::SESSION_STORE_DB_FILE as DB_FILE;
 use crate::constants::session_store::{BUSY_TIMEOUT, NAME_SIDECAR};
 use crate::transcript::{self, Record};
@@ -116,16 +117,144 @@ impl SessionStore {
         Self::prepared(conn)
     }
 
+    /// Merge pre-rebrand `~/.sakana/sessions.db` rows when both directories
+    /// exist and no env var redirects `GAMB_HOME`/`SAKANA_HOME`.
+    pub fn import_legacy_default(&self, opened_path: &Path) {
+        let env_redirected = crate::constants::envkey::var_fallback(
+            crate::constants::envkey::HOME,
+            crate::constants::envkey::LEGACY_HOME,
+        )
+        .is_some();
+        if env_redirected || cfg!(test) {
+            return;
+        }
+        let Some(legacy_path) =
+            std::env::home_dir().map(|h| h.join(LEGACY_SAKANA_DIR).join(DB_FILE))
+        else {
+            return;
+        };
+        let same = std::fs::canonicalize(&legacy_path).ok()
+            == std::fs::canonicalize(opened_path).ok();
+        if legacy_path.is_file() && !same {
+            if let Err(e) = self.import_legacy_from(&legacy_path) {
+                log::warn!(
+                    "legacy session import from {} failed ({e:#})",
+                    legacy_path.display()
+                );
+            }
+        }
+    }
+
     /// The store at [`Self::default_path`], or an in-memory one when it cannot
     /// be opened, logged once.
     pub fn open_default() -> Self {
-        let opened = Self::default_path()
-            .ok_or_else(|| anyhow::anyhow!("no home folder for $GAMB_HOME"))
-            .and_then(|path| Self::open(&path));
-        opened.unwrap_or_else(|e| {
+        let Some(default_path) = Self::default_path() else {
+            log::warn!("session index unavailable (no home folder for $GAMB_HOME); indexing this run only");
+            return Self::in_memory();
+        };
+        let store = Self::open(&default_path).unwrap_or_else(|e| {
             log::warn!("session index unavailable ({e:#}); indexing this run only");
             Self::in_memory()
-        })
+        });
+        store.import_legacy_default(&default_path);
+        store
+    }
+
+    /// Merge session rows from a pre-rebrand `sessions.db` (read-only) without
+    /// clobbering newer names, turn counts, or timestamps in this store.
+    pub(crate) fn import_legacy_from(&self, legacy_path: &Path) -> Result<usize> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let legacy = Connection::open_with_flags(legacy_path, flags)
+            .with_context(|| format!("open legacy session store {}", legacy_path.display()))?;
+        legacy.busy_timeout(BUSY_TIMEOUT)?;
+
+        let has_table: bool = legacy
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !has_table {
+            return Ok(0);
+        }
+
+        let mut has_manual = false;
+        let mut info = legacy.prepare("PRAGMA table_info(sessions)")?;
+        let cols = info.query_map([], |row| row.get::<_, String>(1))?;
+        for col in cols {
+            if col? == "name_is_manual" {
+                has_manual = true;
+            }
+        }
+        drop(info);
+
+        let select_sql = if has_manual {
+            "SELECT id, project, ui_kind, title, name, model, reasoning_effort, turns, created_at, updated_at, name_is_manual FROM sessions"
+        } else {
+            "SELECT id, project, ui_kind, title, name, model, reasoning_effort, turns, created_at, updated_at, 0 FROM sessions"
+        };
+
+        type LegacyRow = (
+            String,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+        );
+        let mut stmt = legacy.prepare(select_sql)?;
+        let rows: Vec<LegacyRow> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        if rows.is_empty() {
+            return Ok(0);
+        }
+
+        let count = rows.len();
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut upsert = tx.prepare(
+                "INSERT INTO sessions
+                   (id, project, ui_kind, title, name, model, reasoning_effort, turns, created_at, updated_at, name_is_manual)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = COALESCE(sessions.name, excluded.name),
+                   name_is_manual = CASE WHEN sessions.name IS NULL THEN excluded.name_is_manual ELSE sessions.name_is_manual END,
+                   turns = MAX(sessions.turns, excluded.turns),
+                   updated_at = MAX(sessions.updated_at, excluded.updated_at)",
+            )?;
+            for row in &rows {
+                upsert.execute(params![
+                    row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10
+                ])?;
+            }
+            drop(upsert);
+            tx.commit()?;
+            Ok(())
+        })?;
+        Ok(count)
     }
 
     pub fn in_memory() -> Self {
@@ -648,5 +777,50 @@ mod tests {
             1,
             "only the transcript row, not the events sidecar"
         );
+    }
+
+    #[test]
+    fn import_legacy_merges_without_clobbering_newer_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy.db");
+        let legacy = SessionStore::open(&legacy_path).unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let only_legacy = "0000000008000-aaaaaaaa";
+        legacy
+            .opened(only_legacy, &project, &UiKind::Cli, Some("local"), Some("high"))
+            .unwrap();
+        legacy.rename(only_legacy, "gamb rebrand cleanup").unwrap();
+
+        let shared = "0000000009000-bbbbbbbb";
+        legacy
+            .opened(shared, &project, &UiKind::Cli, Some("local"), Some("high"))
+            .unwrap();
+        legacy.rename(shared, "old name").unwrap();
+        legacy.touch(shared, &message_at(9001, Message::user("first"))).unwrap();
+
+        let current = SessionStore::open(&dir.path().join("current.db")).unwrap();
+        current
+            .opened(shared, &project, &UiKind::Cli, Some("local"), Some("high"))
+            .unwrap();
+        current.rename(shared, "new name").unwrap();
+        current.touch(shared, &message_at(9500, Message::user("one"))).unwrap();
+        current.touch(shared, &message_at(9600, Message::user("two"))).unwrap();
+
+        let n = current.import_legacy_from(&legacy_path).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(
+            current.get(only_legacy).unwrap().unwrap().name.as_deref(),
+            Some("gamb rebrand cleanup")
+        );
+        let merged = current.get(shared).unwrap().unwrap();
+        assert_eq!(merged.name.as_deref(), Some("new name"));
+        assert_eq!(merged.turns, 2);
+        assert_eq!(merged.updated_ms, 9600);
+
+        // Idempotent on repeat import.
+        assert_eq!(current.import_legacy_from(&legacy_path).unwrap(), 2);
+        assert_eq!(current.list(Some(&project)).unwrap().len(), 2);
     }
 }
