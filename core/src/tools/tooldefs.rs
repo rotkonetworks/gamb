@@ -12,6 +12,7 @@ use super::wasm::invoke_wasm_tool;
 use super::wasm::WasmTool;
 use super::ToolCapability;
 use crate::agent::AgentState;
+use crate::client::message::Message;
 use crate::policy::Policy;
 use crate::project_config::ToolServiceActivation;
 
@@ -23,6 +24,7 @@ pub struct ToolArgs {
     pub(crate) cancel: CancellationToken,
     pub(crate) agent_state: Arc<AgentState>,
     pub(crate) session_id: String,
+    pub(crate) parent_messages: Option<Arc<[Message]>>,
 }
 
 impl ToolArgs {
@@ -43,7 +45,13 @@ impl ToolArgs {
             cancel: cancel.clone(),
             agent_state,
             session_id: session_id.to_owned(),
+            parent_messages: None,
         })
+    }
+
+    pub(crate) fn with_parent_messages(mut self, msgs: Arc<[Message]>) -> Self {
+        self.parent_messages = Some(msgs);
+        self
     }
 
     pub const fn args(&self) -> &Value {

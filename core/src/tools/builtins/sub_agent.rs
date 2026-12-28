@@ -164,12 +164,40 @@ fn output_contract_schema() -> serde_json::Value {
     })
 }
 
+const INHERIT_CONTEXT_MAX_TOKENS: u64 = 16_000;
+const NESTED_SUBAGENT_ERROR: &str =
+    "nested sub-agents are disabled to preserve GPU KV cache and prevent recursion";
+
+fn format_isolated_user_instruction(
+    explicit_sp: Option<&str>,
+    instruction: &str,
+    output_contract: Option<&OutputContract>,
+) -> String {
+    let mut out = String::new();
+    if let Some(sp) = explicit_sp {
+        out.push_str("[Sub-agent Role]\n");
+        out.push_str(sp);
+        out.push_str("\n\n");
+    }
+    out.push_str(
+        "[Isolated Sub-agent Task — your intermediate tool calls and outputs are discarded on return; reply ONLY with the concise distilled result]\n",
+    );
+    out.push_str(instruction);
+    match output_contract {
+        Some(c) => out.push_str(&contract_prompt_suffix(c)),
+        None => out.push_str(
+            "\n\nKeep your final reply concise (<= 2048 bytes) with exact file paths, line numbers, symbols, and findings.",
+        ),
+    }
+    out
+}
+
 /// Build the specification for asynchronously spawning a sub-agent.
 fn spawn_sub_agent_spec() -> ToolSpec {
     serde_json::from_value(serde_json::json!({
         "type": "function",
         "name": "spawn_sub_agent",
-        "description": "Spawn a sub-agent in the background. Its final response is delivered asynchronously to the parent agent; continue other work or call continue while waiting.  Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work.",
+        "description": "Spawn a sub-agent in the background. Its final response is delivered asynchronously to the parent agent; continue other work or call continue while waiting. Omit `system_prompt` to preserve the parent's system+tools KV-cache prefix and pass role guidance inside `instruction`. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -179,7 +207,7 @@ fn spawn_sub_agent_spec() -> ToolSpec {
                 },
                 "system_prompt": {
                     "type": "string",
-                    "description": "System prompt for the sub-agent. If you are about to monitor the progress with using `wait_sub_tasks` tool, you should instruct the agent to report progress (incl. the reasons of toolcall, what the agent is currently working for, and so on) before each tool-call."
+                    "description": "Optional custom system prompt. Omit to preserve the parent's exact KV-cache prefix (recommended on local GPUs). If you are about to monitor the progress with using `wait_sub_tasks` tool, instruct the agent to report progress before each tool-call."
                 },
                 "instruction": {
                     "type": "string",
@@ -192,7 +220,7 @@ fn spawn_sub_agent_spec() -> ToolSpec {
                 },
                 "output_contract": output_contract_schema()
             },
-            "required": ["name", "system_prompt", "instruction"]
+            "required": ["name", "instruction"]
         }
     }))
     .expect("Builtin JSON must be parsable.")
@@ -203,7 +231,8 @@ async fn spawn_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
     #[derive(serde::Deserialize)]
     struct Args {
         name: String,
-        system_prompt: String,
+        #[serde(default)]
+        system_prompt: Option<String>,
         instruction: String,
         timeout_seconds: Option<u64>,
         #[serde(default)]
@@ -216,25 +245,47 @@ async fn spawn_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
         agent_state,
         ..
     } = tool_args;
+    if agent_state.parent_agent().is_some() {
+        anyhow::bail!("{NESTED_SUBAGENT_ERROR}");
+    }
     let args: Args = serde_json::from_value(args_value)?;
-    let system_prompt = match &args.output_contract {
-        Some(c) => format!("{}{}", args.system_prompt, contract_prompt_suffix(c)),
-        None => args.system_prompt,
-    };
+    let explicit_sp = args
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let sub_agent_state = Arc::new(
-        agent_state
-            .fork_for_subagent(&args.name)?
-            .without_tool("spawn_sub_agent")
-            .with_system_prompts([Message::system(&system_prompt)])
-            .with_event_sender(EventSender::AgentMailbox(Arc::downgrade(&agent_state))),
-    );
+    let (sub_agent_state, child_instruction) = if let Some(sp) = explicit_sp {
+        let system_prompt = match &args.output_contract {
+            Some(c) => format!("{sp}{}", contract_prompt_suffix(c)),
+            None => sp.to_owned(),
+        };
+        let state = Arc::new(
+            agent_state
+                .fork_for_subagent(&args.name)?
+                .with_system_prompts([Message::system(&system_prompt)])
+                .with_event_sender(EventSender::AgentMailbox(Arc::downgrade(&agent_state))),
+        );
+        (state, args.instruction)
+    } else {
+        let state = Arc::new(
+            agent_state
+                .fork_for_subagent_preserving_prefix(&args.name)?
+                .with_event_sender(EventSender::AgentMailbox(Arc::downgrade(&agent_state))),
+        );
+        let msg = format_isolated_user_instruction(
+            None,
+            &args.instruction,
+            args.output_contract.as_ref(),
+        );
+        (state, msg)
+    };
     let sub_agent_id = sub_agent_state.agent_id().to_owned();
     let deadline = args.timeout_seconds.map(Duration::from_secs);
 
     // Dropping a Tokio join handle detaches the task. AgentState retains its
     // abort handle and child state through the subtask registry.
-    drop(agent_state.spawn_sub_agent(&sub_agent_state, &args.instruction, deadline, &cancel)?);
+    drop(agent_state.spawn_sub_agent(&sub_agent_state, &child_instruction, deadline, &cancel)?);
 
     Ok(ToolOutput::text(format!(
         "spawned sub-agent {} ({sub_agent_id}); its response will arrive asynchronously",
@@ -358,7 +409,7 @@ fn run_sub_agent_spec() -> ToolSpec {
     serde_json::from_value(serde_json::json!({
         "type": "function",
         "name": "run_sub_agent",
-        "description": "Run a sub-agent with the given system prompt and instruction. Do not use this tool for long-running sub-agents because it blocks the main agent while the sub-agent is processing and only reports the sub-agent's last message from the sub-agent. Even for tasks that are not long-running, do not run sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents or delegation.",
+        "description": "Run an isolated context-preserving sub-agent synchronously and return only its concise final message; all intermediate tool calls and noisy outputs are discarded on return so the parent context never bloats. Omit `system_prompt` (recommended) to run in `/btw` KV-cache prefix-fork mode, which keeps the parent's exact tools+system prefix and inherits completed parent turns (auto-falling back to a fresh empty scratchpad sharing the static tools+system prefix if history exceeds 16k tokens). Pass `inherit_context: false` for a fresh empty scratchpad on large self-contained subtasks.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -368,15 +419,19 @@ fn run_sub_agent_spec() -> ToolSpec {
                 },
                 "system_prompt": {
                     "type": "string",
-                    "description": "system prompt"
+                    "description": "Optional role instructions. Omit for `/btw` KV-cache prefix-fork mode (recommended on local GPUs); if provided alongside `inherit_context: true`, it is injected as a user role block instead of replacing the cached system prompt."
+                },
+                "inherit_context": {
+                    "type": "boolean",
+                    "description": "When true (default when `system_prompt` is omitted), inherit the completed parent conversation prefix up to 16k tokens so KV cache stays hot. Set false for a fresh empty scratchpad sharing only the static tools+system prefix."
                 },
                 "instruction": {
                     "type": "string",
-                    "description": "the first message to be sent",
+                    "description": "The focused task to execute in the isolated sub-agent."
                 },
                 "output_contract": output_contract_schema()
             },
-            "required": ["name", "system_prompt", "instruction"]
+            "required": ["name", "instruction"]
         }
     })).expect("Builtin JSON must be parsable.")
 }
@@ -385,7 +440,10 @@ async fn run_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
     #[derive(serde::Deserialize)]
     struct Args {
         name: String,
-        system_prompt: String,
+        #[serde(default)]
+        system_prompt: Option<String>,
+        #[serde(default)]
+        inherit_context: Option<bool>,
         instruction: String,
         #[serde(default)]
         output_contract: Option<OutputContract>,
@@ -395,25 +453,58 @@ async fn run_sub_agent(tool_args: ToolArgs) -> anyhow::Result<ToolOutput> {
         args: args_value,
         cancel,
         agent_state,
+        parent_messages,
         ..
     } = tool_args;
+    if agent_state.parent_agent().is_some() {
+        anyhow::bail!("{NESTED_SUBAGENT_ERROR}");
+    }
     let args: Args = serde_json::from_value(args_value)?;
-    let system_prompt = match &args.output_contract {
-        Some(c) => format!("{}{}", args.system_prompt, contract_prompt_suffix(c)),
-        None => args.system_prompt,
-    };
+    let explicit_sp = args
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let preserve_prefix = explicit_sp.is_none() || args.inherit_context == Some(true);
 
     // Keep the sub-agent's internal stream private. Its final message is returned
     // through ToolOutput and the parent emits that as its ToolCallEnd.
     let (sub_event_tx, _) = tokio::sync::mpsc::unbounded_channel();
-    let sub_agent_state = Arc::new(
-        agent_state
-            .fork_for_subagent(&args.name)?
-            .with_system_prompts(&[Message::system(&system_prompt)])
-            .with_event_sender(sub_event_tx),
-    );
-
-    let session = agent::run_sub_agent(&sub_agent_state, &args.instruction, &cancel).await?;
+    let session = if preserve_prefix {
+        let sub_agent_state = Arc::new(
+            agent_state
+                .fork_for_subagent_preserving_prefix(&args.name)?
+                .with_event_sender(sub_event_tx),
+        );
+        let prefix = if args.inherit_context.unwrap_or(true) {
+            parent_messages.and_then(|msgs| {
+                let toks = crate::session::approx_history_tokens(&msgs);
+                (toks <= INHERIT_CONTEXT_MAX_TOKENS).then(|| msgs.to_vec())
+            })
+        } else {
+            None
+        };
+        let user_instruction = format_isolated_user_instruction(
+            explicit_sp,
+            &args.instruction,
+            args.output_contract.as_ref(),
+        );
+        agent::run_sub_agent_with_prefix(&sub_agent_state, prefix, &user_instruction, &cancel)
+            .await?
+    } else {
+        let sp = explicit_sp.unwrap_or_default();
+        let system_prompt = match &args.output_contract {
+            Some(c) => format!("{sp}{}", contract_prompt_suffix(c)),
+            None => sp.to_owned(),
+        };
+        let sub_agent_state = Arc::new(
+            agent_state
+                .fork_for_subagent(&args.name)?
+                .with_system_prompts(&[Message::system(&system_prompt)])
+                .with_event_sender(sub_event_tx),
+        );
+        agent::run_sub_agent(&sub_agent_state, &args.instruction, &cancel).await?
+    };
     if cancel.is_cancelled() {
         anyhow::bail!("sub-agent cancelled");
     }
@@ -988,5 +1079,227 @@ mod tests {
         }
         assert!(spawned);
         assert_eq!(agent_state.sub_task_count(), 1);
+    }
+
+    #[test]
+    fn snapshot_completed_prefix_strips_trailing_unanswered_tool_calls() {
+        use crate::client::protocol::{FunctionCall, ToolCall};
+        let tc = |id: &str| ToolCall {
+            id: id.to_owned(),
+            kind: "function".to_owned(),
+            function: FunctionCall {
+                name: "read_file".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        };
+        let tool_res = |id: &str, text: &str| Message {
+            role: "tool".to_owned(),
+            content: Some(text.to_owned()),
+            tool_call_id: Some(id.to_owned()),
+            ..Default::default()
+        };
+
+        // Single unanswered trailing tool call -> stripped
+        let msgs = vec![
+            Message::system("SYS"),
+            Message::user("hello"),
+            Message::assistant("ok"),
+            Message::assistant("").with_tool_calls([tc("c1")]),
+        ];
+        let snap = crate::session::snapshot_completed_prefix(&msgs).unwrap();
+        assert_eq!(snap.len(), 3);
+        assert_eq!(snap[2].content.as_deref(), Some("ok"));
+
+        // Parallel partial tool calls -> whole incomplete assistant batch stripped
+        let partial = vec![
+            Message::system("SYS"),
+            Message::user("u1"),
+            Message::assistant("").with_tool_calls([tc("c1"), tc("c2")]),
+            tool_res("c1", "r1"),
+        ];
+        let snap2 = crate::session::snapshot_completed_prefix(&partial).unwrap();
+        assert_eq!(snap2.len(), 2);
+        assert_eq!(snap2[1].content.as_deref(), Some("u1"));
+
+        // Complete parallel batch -> preserved in full
+        let complete = vec![
+            Message::system("SYS"),
+            Message::user("u1"),
+            Message::assistant("").with_tool_calls([tc("c1"), tc("c2")]),
+            tool_res("c1", "r1"),
+            tool_res("c2", "r2"),
+        ];
+        let snap3 = crate::session::snapshot_completed_prefix(&complete).unwrap();
+        assert_eq!(snap3.len(), 5);
+
+        // Only incomplete call -> None
+        let only_open = vec![Message::assistant("").with_tool_calls([tc("c1")])];
+        assert!(crate::session::snapshot_completed_prefix(&only_open).is_none());
+    }
+
+    #[tokio::test]
+    async fn run_sub_agent_btw_fork_preserves_prefix_and_isolates_history() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let msgs = body["input"].as_array().unwrap();
+                let has_parent_sys = msgs.iter().any(|m| {
+                    m["role"] == "system"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("PARENT_SYS"))
+                });
+                let has_prior_user = msgs
+                    .iter()
+                    .any(|m| m["role"] == "user" && m["content"] == "prior context");
+                let has_prior_assistant = msgs
+                    .iter()
+                    .any(|m| m["role"] == "assistant" && m["content"] == "prior answer");
+                let has_task = msgs.iter().any(|m| {
+                    m["role"] == "user"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("Isolated Sub-agent Task") && c.contains("inspect foo"))
+                });
+                let has_unanswered_call = msgs.iter().any(|m| {
+                    m.get("type").and_then(|v| v.as_str()) == Some("function_call")
+                });
+                has_parent_sys
+                    && has_prior_user
+                    && has_prior_assistant
+                    && has_task
+                    && !has_unanswered_call
+            })
+            .respond_with(completion_response("distilled btw result"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let agent_state = Arc::new(
+            AgentState::new(
+                LlmClient::new_http(server.uri(), "test-key", "test-model"),
+                workspace.path(),
+            )
+            .with_system_prompts([Message::system("PARENT_SYS")]),
+        );
+
+        let parent_msgs = vec![
+            Message::system("PARENT_SYS"),
+            Message::user("prior context"),
+            Message::assistant("prior answer"),
+            Message::assistant("").with_tool_calls([crate::client::protocol::ToolCall {
+                id: "open_call".to_owned(),
+                kind: "function".to_owned(),
+                function: crate::client::protocol::FunctionCall {
+                    name: "run_sub_agent".to_owned(),
+                    arguments: "{}".to_owned(),
+                },
+            }]),
+        ];
+        let snap = crate::session::snapshot_completed_prefix(&parent_msgs).unwrap();
+        let args = r#"{"name":"btw_child","instruction":"inspect foo"}"#;
+        let ta = tool_args(args, workspace.path(), &nopolicy(), &nocancel(), agent_state)
+            .with_parent_messages(Arc::from(snap));
+
+        let output = tokio::time::timeout(Duration::from_secs(3), run_sub_agent(ta))
+            .await
+            .expect("btw sub-agent should finish")
+            .unwrap();
+        assert_eq!(output.output, "distilled btw result");
+    }
+
+    #[tokio::test]
+    async fn run_sub_agent_falls_back_to_fresh_scratchpad_over_16k_budget() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(|request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let msgs = body["input"].as_array().unwrap();
+                let has_parent_sys = msgs.iter().any(|m| {
+                    m["role"] == "system"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("PARENT_SYS_LARGE"))
+                });
+                let dropped_huge_turn = !msgs.iter().any(|m| {
+                    m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("HUGE_MARKER"))
+                });
+                has_parent_sys && dropped_huge_turn
+            })
+            .respond_with(completion_response("fresh scratchpad answer"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let agent_state = Arc::new(
+            AgentState::new(
+                LlmClient::new_http(server.uri(), "test-key", "test-model"),
+                workspace.path(),
+            )
+            .with_system_prompts([Message::system("PARENT_SYS_LARGE")]),
+        );
+
+        // > 16k approx tokens (~4 chars/token -> 80k chars ~= 20k tokens)
+        let huge = format!("HUGE_MARKER {}", "x".repeat(80_000));
+        let parent_msgs = vec![Message::system("PARENT_SYS_LARGE"), Message::user(huge)];
+        let args = r#"{"name":"fresh_child","instruction":"do small task"}"#;
+        let ta = tool_args(args, workspace.path(), &nopolicy(), &nocancel(), agent_state)
+            .with_parent_messages(Arc::from(parent_msgs));
+
+        let output = tokio::time::timeout(Duration::from_secs(3), run_sub_agent(ta))
+            .await
+            .expect("fresh fallback sub-agent should finish")
+            .unwrap();
+        assert_eq!(output.output, "fresh scratchpad answer");
+    }
+
+    #[tokio::test]
+    async fn sub_agent_rejects_nested_call_without_mutating_tools() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (parent_state, _) =
+            AgentState::test_with_cwd_and_event_rx(LlmClient::new_null(), workspace.path());
+        let child_state = Arc::new(
+            parent_state
+                .fork_for_subagent_preserving_prefix("child")
+                .unwrap(),
+        );
+        assert!(
+            child_state
+                .tool_specs()
+                .iter()
+                .any(|s| s.name() == "spawn_sub_agent"),
+            "tool list must remain byte-identical to parent"
+        );
+
+        let err_run = run_sub_agent(tool_args(
+            r#"{"name":"grandchild","instruction":"hi"}"#,
+            workspace.path(),
+            &nopolicy(),
+            &nocancel(),
+            Arc::clone(&child_state),
+        ))
+        .await
+        .unwrap_err();
+        assert!(err_run.to_string().contains("nested sub-agents are disabled"));
+
+        let err_spawn = spawn_sub_agent(tool_args(
+            r#"{"name":"grandchild","instruction":"hi"}"#,
+            workspace.path(),
+            &nopolicy(),
+            &nocancel(),
+            child_state,
+        ))
+        .await
+        .unwrap_err();
+        assert!(err_spawn
+            .to_string()
+            .contains("nested sub-agents are disabled"));
     }
 }

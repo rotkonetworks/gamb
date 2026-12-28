@@ -215,6 +215,44 @@ impl Session {
         session
     }
 
+    /// Create a session pre-seeded with an exact completed parent prefix so
+    /// sub-agents reuse the parent's KV cache without re-inserting system prompts.
+    pub(crate) fn new_with_prefix<S>(
+        id: S,
+        agent_state: Arc<AgentState>,
+        prefix: Vec<Message>,
+    ) -> Self
+    where
+        S: Into<String>,
+    {
+        let id = id.into();
+        let transcript = Transcript::open(agent_state.cwd(), &id);
+        let context_tokens = approx_history_tokens(&prefix);
+        let session = Self {
+            id,
+            is_subagent: false,
+            history: Mutex::new(Vec::new()),
+            token_count: TokenCounter::default_with_context_tokens(context_tokens),
+            compact_override: auto_compact_override(),
+            transcript,
+            task_cancellation_token: Mutex::new(None),
+            task: Mutex::new(None),
+            submitter: None,
+            queue: Mutex::new(Vec::new()),
+            accepted: Mutex::new(VecDeque::new()),
+            steer_queue_pending: AtomicBool::new(false),
+            autonomy: Autonomy::new(),
+            harness: std::sync::RwLock::new(agent_state.harness()),
+            agent_state,
+            client_override: std::sync::RwLock::new(None),
+        };
+        session.index_opened();
+        for message in prefix {
+            session.record(message);
+        }
+        session
+    }
+
     /// Resume from the transcript: rebuild the live history (folding at the latest
     /// compaction) and reopen the log in append mode without re-writing the system
     /// prompt. Missing/empty/unreadable transcript falls back to a fresh session.
@@ -1498,13 +1536,20 @@ impl Session {
             cap_tool_output(&mut output, max_bytes);
             (output, exit_code, Vec::new())
         } else {
+            let parent_prefix =
+                if matches!(call.function.name.as_str(), "run_sub_agent" | "spawn_sub_agent") {
+                    snapshot_completed_prefix(&self.messages()).map(Arc::from)
+                } else {
+                    None
+                };
             let (mut output, exit_code, used, images, dispatch_ok) = match self
                 .agent_state()
-                .dispatch_tool(
+                .dispatch_tool_with_history(
                     &call.function.name,
                     &call.function.arguments,
                     cancel,
                     &self.id,
+                    parent_prefix,
                 )
                 .await
             {
@@ -1865,6 +1910,39 @@ fn cap_tool_output(output: &mut String, max_bytes: usize) -> bool {
 /// Approximate a history's token size, including Responses output items. Those
 /// items replace the reconstructed tool-call estimate when present so content
 /// is not counted twice.
+pub(crate) fn snapshot_completed_prefix(messages: &[Message]) -> Option<Vec<Message>> {
+    if messages.is_empty() {
+        return None;
+    }
+    let mut answered = std::collections::BTreeSet::new();
+    let mut cut = messages.len();
+    for (idx, msg) in messages.iter().enumerate().rev() {
+        if msg.role == "tool" {
+            if let Some(id) = msg.tool_call_id.as_deref() {
+                answered.insert(id);
+            }
+            continue;
+        }
+        if msg.role == "assistant" {
+            if let Some(calls) = msg.tool_calls.as_deref() {
+                if !calls.is_empty() {
+                    let complete = calls.iter().all(|call| answered.contains(call.id.as_str()));
+                    if !complete {
+                        cut = idx;
+                    }
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    if cut == 0 {
+        None
+    } else {
+        Some(messages[..cut].to_vec())
+    }
+}
+
 pub(crate) fn approx_history_tokens(history: &[Message]) -> u64 {
     history
         .iter()

@@ -244,6 +244,45 @@ pub struct AgentState {
 
 impl AgentState {
     /// Fork the agent profile with a new identity, an empty mailbox, fresh
+    /// middleware state, and no event sink, keeping the parent client verbatim
+    /// (including `reasoning_effort`) so KV-cache prefixes stay byte-identical.
+    pub(crate) fn fork_for_subagent_preserving_prefix(
+        self: &Arc<Self>,
+        basename: &str,
+    ) -> Result<Self, anyhow::Error> {
+        anyhow::ensure!(
+            !basename.is_empty()
+                && basename
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '_'),
+            "sub-agent name must contain only ASCII letters, digits, or underscores"
+        );
+
+        Ok(Self {
+            agent_id: generate_random_agent_id(basename),
+            client: self.client.clone(),
+            system_prompts: Arc::clone(&self.system_prompts),
+            tool_activation: self.tool_activation.clone(),
+            tool_services: self.tool_services.clone(),
+            cwd: self.cwd.clone(),
+            policy: self.policy.clone(),
+            engine_builder: self.engine_builder.clone(),
+            middleware_host: Arc::new(self.middleware_host.fresh()),
+            mailbox: Mutex::new(Mailbox::default()),
+            tx_event: EventSender::Null,
+            subtasks: Mutex::new(BTreeMap::new()),
+            ui_kind: UiKind::Unknown,
+            parent_agent: Some(Arc::downgrade(self)),
+            // Subagents are not listed.
+            session_store: None,
+            // Users cannot type slash commands to a sub-agent.
+            ext_cmds: Mutex::new(Vec::new()),
+            harness: self.harness,
+            harness_configured: self.harness_configured,
+        })
+    }
+
+    /// Fork the agent profile with a new identity, an empty mailbox, fresh
     /// middleware state, and no event sink; the caller wires where events go.
     pub(crate) fn fork_for_subagent(
         self: &Arc<Self>,
@@ -658,6 +697,18 @@ impl AgentState {
         cancel: &CancellationToken,
         session_id: &str,
     ) -> anyhow::Result<ToolOutput> {
+        self.dispatch_tool_with_history(name, args, cancel, session_id, None)
+            .await
+    }
+
+    pub(crate) async fn dispatch_tool_with_history(
+        self: Arc<Self>,
+        name: &str,
+        args: &str,
+        cancel: &CancellationToken,
+        session_id: &str,
+        parent_messages: Option<Arc<[Message]>>,
+    ) -> anyhow::Result<ToolOutput> {
         // Checked here, not only when listing specs: the model may still name
         // a tool that is off (from older history, or by guessing), and a
         // default-off module must stay uncallable.
@@ -668,7 +719,7 @@ impl AgentState {
         // A parse failure flows into the caller's error-tool-result
         // path (the model sees it and can correct the call) — an
         // unwrap here panicked the whole turn task with no terminal.
-        let args = ToolArgs::new(
+        let mut args = ToolArgs::new(
             args,
             &self.cwd,
             &self.policy,
@@ -677,6 +728,9 @@ impl AgentState {
             session_id,
         )
         .context("parse tool arguments")?;
+        if let Some(msgs) = parent_messages {
+            args = args.with_parent_messages(msgs);
+        }
         tool.invoke(args).await
     }
 
@@ -876,25 +930,40 @@ pub(crate) async fn run_sub_agent(
     instruction: &str,
     cancel: &CancellationToken,
 ) -> Result<Arc<Session>, anyhow::Error> {
+    run_sub_agent_with_prefix(agent_state, None, instruction, cancel).await
+}
+
+/// Run a turn with a specified sub-agent-state, optionally seeded with a
+/// completed parent conversation prefix to maximize KV-cache reuse.
+pub(crate) async fn run_sub_agent_with_prefix(
+    agent_state: &Arc<AgentState>,
+    prefix: Option<Vec<Message>>,
+    instruction: &str,
+    cancel: &CancellationToken,
+) -> Result<Arc<Session>, anyhow::Error> {
     let engine = agent_state
         .engine_builder()
         .build()
         .context("build sub-agent engine")?;
     let agent_id = agent_state.agent_id();
     let sub_session_id = format!("session_for_{agent_id}");
-    let session = Arc::new(Session::new(&sub_session_id, Arc::clone(agent_state)).into_subagent());
+    let session = match prefix {
+        Some(msgs) if !msgs.is_empty() => {
+            Arc::new(Session::new_with_prefix(&sub_session_id, Arc::clone(agent_state), msgs).into_subagent())
+        }
+        _ => Arc::new(Session::new(&sub_session_id, Arc::clone(agent_state)).into_subagent()),
+    };
     // TODO: The second argument of `run_single_turn` is an id of event sender. This concept is
     //       currently very confusing because for the top-level agent it is a submission id that is
     //       sequentially numbered in [`Submitted::submit`]. Here, for sub-agents, the event sender
     //       id is not checked at all. So we just use an empty str.
-    engine
-        .run_single_turn(
-            Arc::clone(&session),
-            String::new(),
-            instruction.to_owned(),
-            cancel,
-        )
-        .await?;
+    Box::pin(engine.run_single_turn(
+        Arc::clone(&session),
+        String::new(),
+        instruction.to_owned(),
+        cancel,
+    ))
+    .await?;
     Ok(session)
 }
 
