@@ -1,0 +1,28 @@
+{
+  "composer": [
+    "rich-textarea div[contenteditable='true']",
+    "div.ql-editor[contenteditable='true']",
+    "div[role='textbox'][contenteditable='true']",
+    "textarea"
+  ],
+  "sendButton": [
+    "button[aria-label*='Send']",
+    "button.send-button",
+    "button[data-test-id='send-button']"
+  ],
+  "stopButton": [
+    "button[aria-label*='Stop']",
+    "button[data-test-id='stop-button']"
+  ],
+  "responseBlocks": [
+    "model-response message-content",
+    "model-response .markdown",
+    ".response-container .markdown",
+    "message-content"
+  ],
+  "patchCodeBlocks": [
+    "pre code.language-diff",
+    "pre code.language-patch",
+    "pre code"
+  ]
+}

@@ -28,6 +28,7 @@ mod logger;
 mod module;
 mod prefs;
 mod promotion_credit;
+mod remote_patch;
 mod sessions;
 mod spawn;
 mod topup;
@@ -51,7 +52,7 @@ use sakanacode_core::project_config::{global_config_path, load_runtime_section};
 use sakanacode_core::session::store::SessionStore;
 use sakanacode_core::{model_catalog, providers};
 
-use cli::{Cli, Command, ModuleCmd, WorkerCmd};
+use cli::{Cli, Command, ModuleCmd, PermissionMode, WorkerCmd};
 
 fn main() -> Result<()> {
     // First: the sandbox may have started this run to become a command.
@@ -325,6 +326,46 @@ async fn run(args: Cli) -> Result<()> {
                 &client,
                 &cwd,
                 args.json,
+            )
+            .await
+        }
+        Some(Command::Delegate {
+            prompt,
+            continue_thread,
+            mode: delegate_mode,
+            cdp,
+            url,
+            remote,
+            sidecar,
+            selectors,
+            verify,
+            quic_peer,
+            quic_addr,
+            quic_bin,
+            remote_script,
+            no_snapshot,
+            apply_file,
+        }) => {
+            remote_patch::run(
+                &cwd,
+                remote_patch::DelegateArgs {
+                    prompt,
+                    continue_thread,
+                    mode: delegate_mode,
+                    cdp_endpoint: cdp,
+                    target_url: url,
+                    remote_name: remote,
+                    sidecar,
+                    selectors,
+                    verify,
+                    quic_peer,
+                    quic_addr,
+                    quic_bin,
+                    remote_script,
+                    no_snapshot,
+                    apply_file,
+                },
+                mode == PermissionMode::ReadOnly,
             )
             .await
         }

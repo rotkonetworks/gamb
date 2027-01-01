@@ -57,6 +57,7 @@ pub mod agent_mode;
 pub mod skill_gate;
 pub mod sidecars;
 pub mod remote_exec;
+pub mod remote_patch;
 pub mod gateway;
 pub mod zish_feats;
 pub mod attachments;

@@ -809,6 +809,25 @@ pub fn resolve_manifest_path(base_dir: &Path, manifest: &Path) -> PathBuf {
     resolve_relative(base_dir, manifest)
 }
 
+/// Read the raw `[runtime.<key>]` table from `path`, if present.
+///
+/// Used by callers that layer a sparse project section over a global one:
+/// unlike [`load_runtime_section`], the raw table keeps absent keys absent
+/// so the caller can merge without resetting global values.
+///
+/// # Errors
+/// Returns [`ConfigError`] if the file exists but cannot be read or parsed.
+pub fn load_raw_runtime_section(
+    path: &Path,
+    key: &str,
+) -> Result<Option<toml::Value>, ConfigError> {
+    let root = read_root_table(path)?;
+    Ok(root
+        .get("runtime")
+        .and_then(|runtime| runtime.get(key))
+        .cloned())
+}
+
 /// The whole document as one table; a missing file is an empty document.
 fn read_root_table(path: &Path) -> Result<toml::Table, ConfigError> {
     match std::fs::read_to_string(path) {

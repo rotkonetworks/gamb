@@ -1,0 +1,10 @@
+{
+  "name": "gamb-gemini-cdp-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "CDP browser sidecar for gamb delegate (attaches to existing Chromium via --remote-debugging-port)",
+  "dependencies": {
+    "puppeteer-core": "^23.11.1"
+  }
+}

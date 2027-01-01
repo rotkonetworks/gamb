@@ -240,6 +240,54 @@ pub enum Command {
         #[arg(long)]
         app_token: Option<String>,
     },
+    /// Delegate a task to a remote web assistant (e.g. gemini.google.com) via
+    /// a CDP browser sidecar and apply the returned `.patch` locally.
+    Delegate {
+        /// Task prompt (omit or pass `-` to read from stdin).
+        prompt: Option<String>,
+        /// Reuse the saved remote conversation URL for this repository.
+        #[arg(long = "continue")]
+        continue_thread: bool,
+        /// Override `[runtime.remote_patch] mode` (`auto`, `ask`, `save-only`).
+        #[arg(long, value_enum)]
+        mode: Option<DelegateMode>,
+        /// Override Chromium DevTools Protocol endpoint (default `http://127.0.0.1:9222`).
+        #[arg(long)]
+        cdp: Option<String>,
+        /// Override initial remote web app URL.
+        #[arg(long)]
+        url: Option<String>,
+        /// Git remote name to send (default `origin`).
+        #[arg(long)]
+        remote: Option<String>,
+        /// Path to the CDP bridge sidecar script (`bridge.mjs`).
+        #[arg(long, value_name = "PATH")]
+        sidecar: Option<PathBuf>,
+        /// Optional path to custom DOM selectors JSON.
+        #[arg(long, value_name = "PATH")]
+        selectors: Option<PathBuf>,
+        /// Post-apply verification command argv (repeatable, e.g. `--verify cargo --verify check`).
+        #[arg(long, value_name = "ARG")]
+        verify: Vec<String>,
+        /// Remote `rotkonetworks/quicnet` peer id hosting Chromium + CDP bridge.
+        #[arg(long, value_name = "PEER_ID", requires = "quic_addr")]
+        quic_peer: Option<String>,
+        /// Remote `quicnet` endpoint (`host:port`).
+        #[arg(long, value_name = "HOST:PORT", requires = "quic_peer")]
+        quic_addr: Option<String>,
+        /// Local `quicnet` binary path (default `quicnet`).
+        #[arg(long, value_name = "BIN")]
+        quic_bin: Option<String>,
+        /// Remote path to `bridge.mjs` on the `quicnet` peer.
+        #[arg(long, value_name = "PATH")]
+        remote_script: Option<String>,
+        /// Skip pre-apply `git stash create` snapshot.
+        #[arg(long)]
+        no_snapshot: bool,
+        /// Skip CDP call and verify/apply an existing `.patch` file directly.
+        #[arg(long, value_name = "PATH")]
+        apply_file: Option<PathBuf>,
+    },
     /// Inspect and validate the project's wasm middleware modules.
     Module {
         #[command(subcommand)]
@@ -381,6 +429,14 @@ pub enum PermissionMode {
     ReadOnly,
     WorkspaceWrite,
     FullAccess,
+}
+
+/// Patch apply policy override for `gamb delegate --mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DelegateMode {
+    Auto,
+    Ask,
+    SaveOnly,
 }
 
 impl Cli {

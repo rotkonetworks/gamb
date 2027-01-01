@@ -1,0 +1,285 @@
+//! CLI runner for `gamb delegate` — remote web-agent delegation with local
+//! `.patch` verification and config-gated `git apply`.
+
+use std::io::BufRead;
+use std::io::IsTerminal;
+use std::io::Read;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::bail;
+use sakanacode_core::agent_mode::AgentMode;
+use sakanacode_core::remote_patch::BridgeRequest;
+use sakanacode_core::remote_patch::BridgeTransport;
+use sakanacode_core::remote_patch::PatchApplyMode;
+use sakanacode_core::remote_patch::RemotePatchConfig;
+use sakanacode_core::remote_patch::apply_patch_file;
+use sakanacode_core::remote_patch::build_delegation_prompt;
+use sakanacode_core::remote_patch::build_sidecar_spec;
+use sakanacode_core::remote_patch::collect_repo_context;
+use sakanacode_core::remote_patch::extract_unified_patch;
+use sakanacode_core::remote_patch::invoke_cdp_bridge;
+use sakanacode_core::remote_patch::load_session;
+use sakanacode_core::remote_patch::save_patch_artifact;
+use sakanacode_core::remote_patch::save_session;
+use sakanacode_core::remote_patch::verify_patch_file;
+
+use crate::cli::DelegateMode;
+
+/// CLI overrides for `gamb delegate`.
+#[derive(Debug, Clone)]
+pub struct DelegateArgs {
+    pub prompt: Option<String>,
+    pub continue_thread: bool,
+    pub mode: Option<DelegateMode>,
+    pub cdp_endpoint: Option<String>,
+    pub target_url: Option<String>,
+    pub remote_name: Option<String>,
+    pub sidecar: Option<PathBuf>,
+    pub selectors: Option<PathBuf>,
+    pub verify: Vec<String>,
+    pub quic_peer: Option<String>,
+    pub quic_addr: Option<String>,
+    pub quic_bin: Option<String>,
+    pub remote_script: Option<String>,
+    pub no_snapshot: bool,
+    pub apply_file: Option<PathBuf>,
+}
+
+/// Run `gamb delegate`.
+pub async fn run(cwd: &Path, args: DelegateArgs, read_only: bool) -> Result<()> {
+    let mut cfg = RemotePatchConfig::load_effective(cwd);
+    if let Some(m) = args.mode {
+        cfg.mode = match m {
+            DelegateMode::Auto => PatchApplyMode::Auto,
+            DelegateMode::Ask => PatchApplyMode::Ask,
+            DelegateMode::SaveOnly => PatchApplyMode::SaveOnly,
+        };
+    }
+    if let Some(cdp) = args.cdp_endpoint {
+        cfg.cdp_endpoint = cdp;
+    }
+    if let Some(url) = args.target_url {
+        cfg.target_url = url;
+    }
+    if let Some(remote) = args.remote_name {
+        cfg.remote_name = remote;
+    }
+    if let Some(sidecar) = args.sidecar {
+        cfg.sidecar_script = Some(sidecar);
+    }
+    if let Some(selectors) = args.selectors {
+        cfg.selectors_path = Some(selectors);
+    }
+    if !args.verify.is_empty() {
+        cfg.verify_argv = args.verify;
+    }
+    if let (Some(peer_id), Some(addr)) = (args.quic_peer, args.quic_addr) {
+        let remote_script = args
+            .remote_script
+            .or_else(|| {
+                cfg.sidecar_script
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "sidecars/gemini-cdp-bridge/bridge.mjs".to_owned());
+        cfg.transport = BridgeTransport::QuicNet {
+            peer_id,
+            addr,
+            quic_bin: args.quic_bin.unwrap_or_else(|| "quicnet".to_owned()),
+            remote_program: "node".to_owned(),
+            remote_script,
+        };
+    }
+    if args.no_snapshot {
+        cfg.snapshot_before = false;
+    }
+
+    let agent_mode = if read_only {
+        AgentMode::Plan
+    } else {
+        AgentMode::Build
+    };
+
+    if let Some(patch_path) = args.apply_file {
+        return handle_patch_file(cwd, &patch_path, &cfg, agent_mode).await;
+    }
+
+    let task = read_task_prompt(args.prompt)?;
+    let ctx = collect_repo_context(cwd, &cfg.remote_name, cfg.include_dirty_diff)
+        .await
+        .map_err(anyhow::Error::msg)
+        .context("failed to collect git repository context")?;
+
+    let mut session = load_session(cwd);
+    let conversation_url = if args.continue_thread {
+        session.conversation_url.clone()
+    } else {
+        None
+    };
+
+    let full_prompt = build_delegation_prompt(&task, &ctx, conversation_url.is_some());
+    let spec = build_sidecar_spec(&cfg, cwd)
+        .map_err(anyhow::Error::msg)
+        .context("failed to prepare CDP sidecar")?;
+
+    let req = BridgeRequest {
+        cdp_endpoint: cfg.cdp_endpoint.clone(),
+        target_url: cfg.target_url.clone(),
+        conversation_url,
+        prompt: full_prompt,
+        timeout_secs: cfg.timeout_secs,
+        selectors_path: cfg.selectors_path.clone(),
+    };
+
+    eprintln!(
+        "gamb delegate: sending task for {} ({}@{}) via {} ...",
+        ctx.remote_url,
+        ctx.branch,
+        &ctx.head_sha[..ctx.head_sha.len().min(8)],
+        cfg.cdp_endpoint
+    );
+
+    let resp = invoke_cdp_bridge(&spec, &req)
+        .await
+        .map_err(anyhow::Error::msg)
+        .context("CDP bridge turn failed")?;
+
+    if let Some(ref url) = resp.conversation_url {
+        session.conversation_url = Some(url.clone());
+    }
+
+    if !resp.text.trim().is_empty() {
+        println!("{}", resp.text.trim());
+    }
+
+    let patch_text = if !resp.patches.is_empty() {
+        Some(resp.patches.join("\n"))
+    } else {
+        extract_unified_patch(&resp.text)
+    };
+
+    let Some(patch_text) = patch_text else {
+        let _ = save_session(cwd, &session);
+        eprintln!("gamb delegate: no unified diff (.patch) found in response.");
+        return Ok(());
+    };
+
+    let patch_path = save_patch_artifact(cwd, &patch_text)
+        .map_err(anyhow::Error::msg)
+        .context("failed to save .patch artifact")?;
+    session.last_patch_path = Some(patch_path.clone());
+    let _ = save_session(cwd, &session);
+
+    eprintln!("gamb delegate: saved patch to {}", patch_path.display());
+    handle_patch_file(cwd, &patch_path, &cfg, agent_mode).await
+}
+
+async fn handle_patch_file(
+    cwd: &Path,
+    patch_path: &Path,
+    cfg: &RemotePatchConfig,
+    agent_mode: AgentMode,
+) -> Result<()> {
+    let stat = verify_patch_file(cwd, patch_path, cfg.three_way)
+        .await
+        .map_err(anyhow::Error::msg)
+        .context("patch verification (`git apply --check`) failed")?;
+
+    eprintln!("Patch check passed:\n{stat}");
+
+    let effective_mode = if agent_mode == AgentMode::Plan {
+        PatchApplyMode::SaveOnly
+    } else {
+        cfg.mode
+    };
+
+    match effective_mode {
+        PatchApplyMode::SaveOnly => {
+            eprintln!(
+                "Mode is save_only (or read-only sandbox). Apply manually with:\n  git apply --3way {}",
+                patch_path.display()
+            );
+            Ok(())
+        }
+        PatchApplyMode::Ask => {
+            if !prompt_apply_patch(patch_path)? {
+                eprintln!("Skipped applying {}.", patch_path.display());
+                return Ok(());
+            }
+            execute_apply(cwd, patch_path, cfg, agent_mode).await
+        }
+        PatchApplyMode::Auto => execute_apply(cwd, patch_path, cfg, agent_mode).await,
+    }
+}
+
+async fn execute_apply(
+    cwd: &Path,
+    patch_path: &Path,
+    cfg: &RemotePatchConfig,
+    agent_mode: AgentMode,
+) -> Result<()> {
+    let outcome = apply_patch_file(cwd, patch_path, cfg, agent_mode)
+        .await
+        .map_err(anyhow::Error::msg)?;
+
+    if let Some(ref commit) = outcome.snapshot_commit {
+        eprintln!("Pre-apply snapshot: {commit}");
+    }
+
+    if let Some(ref err) = outcome.verify_error {
+        if outcome.rolled_back {
+            bail!("verify command failed and working tree was restored from snapshot: {err}");
+        }
+        bail!("verify command failed (rollback unavailable): {err}");
+    }
+
+    eprintln!("Applied patch cleanly.");
+    Ok(())
+}
+
+fn prompt_apply_patch(patch_path: &Path) -> Result<bool> {
+    let stdin = std::io::stdin();
+    let mut stderr = std::io::stderr();
+    let mut line = String::new();
+
+    loop {
+        write!(stderr, "Apply patch? [a]pply / [d]iff / [s]kip: ")?;
+        stderr.flush()?;
+        line.clear();
+        if stdin.lock().read_line(&mut line)? == 0 {
+            return Ok(false);
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "a" | "apply" | "y" | "yes" => return Ok(true),
+            "s" | "skip" | "n" | "no" | "" => return Ok(false),
+            "d" | "diff" | "v" | "view" => {
+                let raw = std::fs::read_to_string(patch_path)?;
+                println!("{raw}");
+            }
+            _ => {
+                writeln!(stderr, "Enter 'a' (apply), 'd' (view diff), or 's' (skip).")?;
+            }
+        }
+    }
+}
+
+fn read_task_prompt(arg: Option<String>) -> Result<String> {
+    match arg {
+        Some(p) if p != "-" => Ok(p),
+        _ => {
+            if std::io::stdin().is_terminal() {
+                bail!("provide a task prompt argument or pipe it on stdin");
+            }
+            let mut buf = String::new();
+            std::io::stdin().read_to_string(&mut buf)?;
+            if buf.trim().is_empty() {
+                bail!("empty task prompt on stdin");
+            }
+            Ok(buf)
+        }
+    }
+}
