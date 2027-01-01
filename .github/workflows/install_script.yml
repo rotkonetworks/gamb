@@ -14,20 +14,14 @@ permissions:
   contents: read
 
 jobs:
+  # Linux-only: macOS builds are dropped to stay within Actions credits.
   test:
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            shells: sh dash bash
-          - os: macos-latest
-            shells: sh dash
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7
 
       - name: Test the install script
         env:
-          SHELLS: ${{ matrix.shells }}
+          SHELLS: sh dash bash
         run: cli/install_test.sh $SHELLS

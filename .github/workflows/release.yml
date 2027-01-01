@@ -1,0 +1,96 @@
+name: Release
+
+# Linux-only binary releases: x86_64 and aarch64, built on GitHub's native
+# runners (no cross-compilation). macOS/Windows builds are intentionally
+# dropped to stay within Actions credits. Publishing happens on a `v*` tag.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            asset: gamb-linux-x86_64.tar.gz
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: gamb-linux-aarch64.tar.gz
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }} wasm32-wasip1
+
+      - name: Install cargo-component
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-component
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            core
+            cli
+          key: release-${{ matrix.target }}
+          save-if: false
+
+      - name: Build std modules
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/std_modules/target
+        run: |
+          set -eu
+          for manifest in std_modules/*/Cargo.toml; do
+            dir=$(dirname "$manifest")
+            name=$(basename "$dir")
+            cargo component build --release --manifest-path "$manifest"
+            cp "$CARGO_TARGET_DIR/wasm32-wasip1/release/$name.wasm" "$dir/$name.wasm"
+          done
+
+      - name: Link embedded std modules
+        run: |
+          set -eu
+          mkdir -p core/embedded_wasm
+          for wasm in std_modules/*/*.wasm; do
+            name=$(basename "$wasm" .wasm)
+            ln -sf "../../std_modules/$name/$name.wasm" "core/embedded_wasm/$name.wasm"
+            ln -sf "../../std_modules/$name/manifest.toml" "core/embedded_wasm/$name.toml"
+          done
+
+      - name: Build release binaries
+        run: |
+          set -eu
+          cargo build --release --target ${{ matrix.target }} \
+            --manifest-path cli/Cargo.toml --bin gamb --bin gamb-mcp
+
+      - name: Package asset
+        run: |
+          set -eu
+          stage="${RUNNER_TEMP}/package"
+          mkdir -p "$stage"
+          cp "cli/target/${{ matrix.target }}/release/gamb" "$stage/"
+          cp "cli/target/${{ matrix.target }}/release/gamb-mcp" "$stage/"
+          tar -C "$stage" -czf "${RUNNER_TEMP}/${{ matrix.asset }}" gamb gamb-mcp
+          (cd "$RUNNER_TEMP" && sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256")
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ runner.temp }}/${{ matrix.asset }}
+            ${{ runner.temp }}/${{ matrix.asset }}.sha256
