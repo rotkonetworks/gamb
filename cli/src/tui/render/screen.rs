@@ -30,6 +30,8 @@ pub(in crate::tui) struct Screen {
     prev: Vec<String>,
     /// Row within the tail where the hardware cursor was left.
     cursor_row: usize,
+    /// Last composer cursor position, used to skip no-op frames completely.
+    last_cursor: Option<Position>,
     width: u16,
     height: u16,
 }
@@ -39,6 +41,7 @@ impl Screen {
         Self {
             prev: Vec::new(),
             cursor_row: 0,
+            last_cursor: None,
             width: 0,
             height: 0,
         }
@@ -53,6 +56,7 @@ impl Screen {
     pub(in crate::tui) fn reset(&mut self) {
         self.prev.clear();
         self.cursor_row = 0;
+        self.last_cursor = None;
         self.height = 0;
     }
 
@@ -88,6 +92,10 @@ impl Screen {
             || tw != self.width
             || th != self.height
             || rows.len() != self.prev.len();
+
+        if !full && rows == self.prev && cursor == self.last_cursor {
+            return Ok(());
+        }
 
         let mut out = String::new();
         out.push_str(esc::SYNC_BEGIN);
@@ -153,6 +161,7 @@ impl Screen {
         out.push_str(esc::SYNC_END);
 
         self.cursor_row = park.y as usize;
+        self.last_cursor = cursor;
         self.prev = rows;
         self.width = tw;
         self.height = th;
@@ -313,8 +322,7 @@ mod tests {
         let mut s = Screen::new();
         draw_str(&mut s, (40, 12), &[], &["fish row", "status row"], None);
         let out = draw_str(&mut s, (40, 12), &[], &["fish row", "status row"], None);
-        assert!(!out.contains("fish row") && !out.contains("status row"));
-        assert!(!out.contains("\x1b[2K") && !out.contains("\x1b[0J"));
+        assert!(out.is_empty(), "unchanged frame must write zero bytes so terminal selection is preserved");
     }
 
     /// A one-row change rewrites exactly that row.

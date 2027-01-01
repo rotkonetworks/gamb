@@ -477,6 +477,15 @@ impl App {
         }
     }
 
+    /// Whether the event loop needs the 90ms animation/modal timer active.
+    /// When idle (or when animations are disabled via `GAMB_NO_ANIMATION=1`
+    /// or `SAKANA_NO_ANIMATION=1`) with no modal open, the loop blocks purely
+    /// on input/core/resize events so stdout stays silent and terminal
+    /// selection works.
+    pub fn needs_tick(&self, allow_animation: bool) -> bool {
+        self.modal.is_some() || (allow_animation && self.is_busy())
+    }
+
     /// Time tick from the event loop: advances the animation frame and, while
     /// an operation runs, the swimming fish.
     pub fn on_tick(&mut self) {
