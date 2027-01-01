@@ -1,0 +1,77 @@
+/// Sakana Code middleware interface
+///
+/// A middleware module is a Wasm component implementing host-invoked runtime hooks.
+package sakanacode:middleware@0.1.0;
+
+interface host {
+  /// Writes a log message to the host.
+  ///
+  /// # Parameters
+  /// - `level`: The severity or category of the log message.
+  /// - `message`: The message to log.
+  log: func(level: string, message: string);
+
+  /// Make a one-turn LLM call with a system prompt and user message.
+  simple-call-llm: func(system-prompt: string, user-message: string) -> string;
+
+  /// Get parameter JSON.
+  parameters: func() -> string;
+
+  /// Get state JSON.
+  get-state: func() -> string;
+
+  /// Set state JSON.
+  set-state: func(value-json: string);
+}
+
+world middleware-module {
+  import host;
+
+  /// Handles a serialized `MiddlewareEventEnvelope` and returns a serialized
+  /// `MiddlewareModuleResponse`.
+  export handle: func(event-json: string) -> string;
+
+  /// Takes a serialized `MiddlewareContext` and returns a serialized
+  /// `SlashCommandsResponse` listing the slash commands this module offers.
+  export slash-commands: func(context-json: string) -> string;
+}
+world middleware-module-wasi {
+  import host;
+  import wasi:cli/environment@0.2.12;
+  import wasi:cli/exit@0.2.12;
+  import wasi:io/error@0.2.12;
+  import wasi:io/poll@0.2.12;
+  import wasi:io/streams@0.2.12;
+  import wasi:cli/stdin@0.2.12;
+  import wasi:cli/stdout@0.2.12;
+  import wasi:cli/stderr@0.2.12;
+  import wasi:cli/terminal-input@0.2.12;
+  import wasi:cli/terminal-output@0.2.12;
+  import wasi:cli/terminal-stdin@0.2.12;
+  import wasi:cli/terminal-stdout@0.2.12;
+  import wasi:cli/terminal-stderr@0.2.12;
+  import wasi:clocks/monotonic-clock@0.2.12;
+  import wasi:clocks/wall-clock@0.2.12;
+  import wasi:filesystem/types@0.2.12;
+  import wasi:filesystem/preopens@0.2.12;
+  import wasi:sockets/network@0.2.12;
+  import wasi:sockets/instance-network@0.2.12;
+  import wasi:sockets/udp@0.2.12;
+  import wasi:sockets/udp-create-socket@0.2.12;
+  import wasi:sockets/tcp@0.2.12;
+  import wasi:sockets/tcp-create-socket@0.2.12;
+  import wasi:sockets/ip-name-lookup@0.2.12;
+  import wasi:random/random@0.2.12;
+  import wasi:random/insecure@0.2.12;
+  import wasi:random/insecure-seed@0.2.12;
+  import wasi:http/types@0.2.12;
+  import wasi:http/outgoing-handler@0.2.12;
+
+  /// Handles a serialized `MiddlewareEventEnvelope` and returns a serialized
+  /// `MiddlewareModuleResponse`.
+  export handle: func(event-json: string) -> string;
+
+  /// Takes a serialized `MiddlewareContext` and returns a serialized
+  /// `SlashCommandsResponse` listing the slash commands this module offers.
+  export slash-commands: func(context-json: string) -> string;
+}
