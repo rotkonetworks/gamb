@@ -91,6 +91,10 @@ impl ModelMetadata {
             #[serde(default)]
             context_window: serde_json::Value,
             #[serde(default)]
+            max_model_len: serde_json::Value,
+            #[serde(default)]
+            meta: serde_json::Value,
+            #[serde(default)]
             is_representative: serde_json::Value,
             #[serde(default)]
             is_preferred: serde_json::Value,
@@ -101,7 +105,12 @@ impl ModelMetadata {
         let item: Item = serde_json::from_value(value)?;
         Ok(Self {
             id: item.id.trim().to_owned(),
-            context_window: item.context_window.as_u64().filter(|&w| w > 0),
+            context_window: item
+                .context_window
+                .as_u64()
+                .or_else(|| item.max_model_len.as_u64())
+                .or_else(|| item.meta.get("n_ctx").and_then(serde_json::Value::as_u64))
+                .filter(|&w| w > 0),
             is_representative: item.is_representative.as_bool(),
             is_preferred: item.is_preferred.as_bool(),
             disabled: item.disabled.as_bool().unwrap_or_default(),
@@ -341,6 +350,35 @@ mod tests {
             is_preferred: None,
             disabled: false,
         }
+    }
+
+    #[test]
+    fn tabby_style_model_uses_max_model_len() {
+        let entry: serde_json::Value = serde_json::json!({
+            "id": "Muse-Glimmer-1.5-30B-EXL3-3.5bpw",
+            "meta": { "n_ctx": 131072, "n_ctx_train": 1048576 },
+            "max_model_len": 131072,
+        });
+        assert_eq!(ModelMetadata::from_json_value(entry).unwrap().context_window, Some(131_072));
+    }
+
+    #[test]
+    fn tabby_style_model_falls_back_to_meta_n_ctx() {
+        let entry: serde_json::Value = serde_json::json!({
+            "id": "glimmer",
+            "meta": { "n_ctx": 131072 },
+        });
+        assert_eq!(ModelMetadata::from_json_value(entry).unwrap().context_window, Some(131_072));
+    }
+
+    #[test]
+    fn context_window_field_wins_over_max_model_len() {
+        let entry: serde_json::Value = serde_json::json!({
+            "id": "m",
+            "context_window": 400000,
+            "max_model_len": 131072,
+        });
+        assert_eq!(ModelMetadata::from_json_value(entry).unwrap().context_window, Some(400_000));
     }
 
     #[test]

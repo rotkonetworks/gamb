@@ -108,8 +108,13 @@ impl App {
             // The core's own numbers: the context signal gates /compact, so
             // the CLI never re-derives sizes from UI state (which diverges
             // from the history after /clear, respawns, and resumes).
-            EventMsg::TokenUsage { context_tokens, .. } => {
+            EventMsg::TokenUsage {
+                context_tokens,
+                context_window,
+                ..
+            } => {
                 self.context_tokens = Some(context_tokens);
+                self.context_window = Some(context_window);
             }
             // Names are persisted in the shared index; the picker reads them when opened.
             EventMsg::TitleUpdated { .. } => {}
@@ -1386,6 +1391,7 @@ mod tests {
             },
         ));
         assert_eq!(app.context_tokens, Some(42_000));
+        assert_eq!(app.context_window, Some(120_000));
     }
 
     /// If the core settles a cancelled compaction with TurnAborted, the

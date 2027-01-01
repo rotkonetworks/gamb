@@ -130,6 +130,10 @@ impl App {
         let dotsep = Span::styled(format!(" {} ", theme::glyph::DOT), dim);
         let (mode_text, mode_color) = mode_status(self.mode);
         let mut left = vec![Span::styled(format!(" {}", self.model), muted)];
+        if let Some(window) = self.context_window.filter(|&w| w > 0) {
+            left.push(dotsep.clone());
+            left.push(Span::styled(context_readout(self.context_tokens.unwrap_or(0), window), muted));
+        }
         if let Some(effort) = &self.effort {
             left.push(dotsep.clone());
             left.push(Span::styled(effort.clone(), muted));
@@ -292,6 +296,19 @@ impl App {
 
 /// The status line's update notice, in full or in the short form a narrow
 /// terminal still fits.
+/// "42.0k/131k" next to the model: used at one decimal, window rounded.
+/// Below 1k both sides fall back to raw counts (no misleading rounding).
+fn context_readout(used: u64, window: u64) -> String {
+    let fmt = |n: u64| -> String {
+        if n < 1_000 {
+            n.to_string()
+        } else {
+            format!("{:.1}k", n as f64 / 1_000.0)
+        }
+    };
+    format!("{}/{}k", fmt(used), (window as f64 / 1_000.0).round() as u64)
+}
+
 fn update_notice(status: &Status, short: bool) -> Line<'static> {
     let muted = Style::default().fg(theme::muted());
     let dot = theme::glyph::DOT;
@@ -363,6 +380,14 @@ fn git_branch(cwd: &Path) -> Option<String> {
 mod tests {
     use super::super::op::{CompactState, Operation, TurnState};
     use super::super::test_support::*;
+    use super::context_readout;
+
+    #[test]
+    fn context_readout_formats_used_over_window() {
+        assert_eq!(context_readout(42_000, 131_072), "42.0k/131k");
+        assert_eq!(context_readout(999, 131_072), "999/131k");
+        assert_eq!(context_readout(0, 120_000), "0/120k");
+    }
 
     /// `tail_height` and `render_tail_into` agree: painting into a buffer of
     /// exactly that height lands the status line on the BOTTOM row. Drift

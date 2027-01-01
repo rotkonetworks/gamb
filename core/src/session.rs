@@ -963,7 +963,12 @@ impl Session {
 
     fn emit_context_usage(&self, id: &str) {
         let context_tokens = self.token_count.current_context_tokens();
-        let context_window = crate::model_catalog::context_window(self.client().model_id());
+        // Uncataloged models report the fallback window so frontends can
+        // show a token budget instead of nothing.
+        let context_window = match crate::model_catalog::context_window(self.client().model_id()) {
+            0 => crate::constants::agent::FALLBACK_CONTEXT_WINDOW,
+            window => window,
+        };
         let compact_limit = self.compact_limit();
         let last_output_tokens = self.token_count.last_output_tokens();
         let total_input_tokens = self.token_count.total_input_tokens();
@@ -2122,7 +2127,7 @@ mod tests {
     use crate::client::retryable::fast_retry_schedule;
     use crate::client::LlmClient;
     use crate::client::LlmError;
-    use crate::constants::agent::{DEFAULT_SYSTEM_PROMPT, FALLBACK_AUTO_COMPACT_TOKEN_LIMIT};
+    use crate::constants::agent::{DEFAULT_SYSTEM_PROMPT, FALLBACK_AUTO_COMPACT_TOKEN_LIMIT, FALLBACK_CONTEXT_WINDOW};
     use crate::model_catalog::{self, ModelMetadata};
     use crate::project_config::ToolActivation;
     use crate::protocol::{Attachment, Event};
@@ -4354,7 +4359,10 @@ mod tests {
                 ..
             } => {
                 assert!(context_tokens > 0, "seeded from the system prefix");
-                assert_eq!(context_window, 0, "null clients have no known model window");
+                assert_eq!(
+                    context_window, FALLBACK_CONTEXT_WINDOW,
+                    "null clients fall back to the assumed window"
+                );
                 assert_eq!(compact_limit, session.compact_limit());
             }
             other => panic!("expected TokenUsage first, got {other:?}"),

@@ -357,7 +357,8 @@ pub enum EventMsg {
     /// deserializer.
     TokenUsage {
         context_tokens: u64,
-        /// Model's reported maximum context window; zero when it is unknown.
+        /// Model's context window; the agent falls back to its assumed window
+        /// when the model is uncataloged.
         #[serde(default)]
         context_window: u64,
         compact_limit: u64,

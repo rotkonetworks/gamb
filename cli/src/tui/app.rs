@@ -141,6 +141,8 @@ pub struct App {
     /// The context size the core last reported (`TokenUsage`), if any turn
     /// has settled yet. The exact number that drives auto-compaction.
     context_tokens: Option<u64>,
+    /// The context window the core last reported (`TokenUsage`), if any.
+    context_window: Option<u64>,
     /// The latest reply in the transcript, as the model wrote it (`/copy`).
     last_reply: Option<String>,
     /// The submission id of a continuation the host announced but has not
@@ -241,6 +243,7 @@ impl App {
             request: None,
             exit_notes: Vec::new(),
             context_tokens: None,
+            context_window: None,
             last_reply: None,
             continuation_pending: None,
             steering: Vec::new(),
