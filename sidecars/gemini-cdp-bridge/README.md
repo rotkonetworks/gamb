@@ -15,6 +15,26 @@
    ```
    Sign in to `https://gemini.google.com/u/1/app?pageId=none` once in that profile.
 
+## Headless (fully background / unprompted)
+
+The bridge only attaches over CDP via `puppeteer.connect({ browserURL })` — it
+never launches a browser, never opens a window, and never brings one to the
+front. For headless use, start Chromium once headlessly with the same profile
+(login persists in the profile) and park it:
+
+```sh
+chromium --headless=new --remote-debugging-port=9222 \
+  --user-data-dir="$HOME/.config/chromium-gamb" &
+```
+
+Log in once on a visible launch first if the profile is new. Consent /
+approval modals ("Run Command / Allow / …") are auto-allowed by default
+(`BridgeRequest` `auto_allow` field, default `true`; set `false` to disable);
+the bridge never clicks "Don't allow"/Deny/Block/Cancel and never bypasses
+login or CAPTCHA — if either appears, log in once on a visible launch and
+relaunch headlessly. New pages are never created: if no `gemini.google.com`
+page exists the bridge reuses an existing page or errors.
+
 3. Configure `~/.gamb/config.toml` (or `<repo>/.gamb/config.toml`):
    ```toml
    [runtime.remote_patch]

@@ -287,6 +287,9 @@ pub enum Command {
         /// Skip CDP call and verify/apply an existing `.patch` file directly.
         #[arg(long, value_name = "PATH")]
         apply_file: Option<PathBuf>,
+        /// State dir for saved patches/session (default `$GAMB_STATE_DIR` or `<cwd>/.gamb`).
+        #[arg(long, value_name = "PATH")]
+        state_dir: Option<PathBuf>,
     },
     /// Inspect and validate the project's wasm middleware modules.
     Module {
@@ -619,11 +622,7 @@ mod tests {
             other => panic!("expected Login, got {other:?}"),
         }
         match parse(&["login", "tee", "https://example.tee.rotko.net"]).command {
-            Some(Command::Login {
-                provider,
-                url,
-                ..
-            }) => {
+            Some(Command::Login { provider, url, .. }) => {
                 assert_eq!(provider.as_deref(), Some("tee"));
                 assert_eq!(url.as_deref(), Some("https://example.tee.rotko.net"));
             }
@@ -795,7 +794,10 @@ mod tests {
 
     #[test]
     fn logout_and_doctor_are_subcommands() {
-        assert!(matches!(parse(&["logout"]).command, Some(Command::Logout { .. })));
+        assert!(matches!(
+            parse(&["logout"]).command,
+            Some(Command::Logout { .. })
+        ));
         assert!(matches!(parse(&["doctor"]).command, Some(Command::Doctor)));
     }
 
@@ -1080,7 +1082,15 @@ mod tests {
     #[test]
     fn feedback_command_parses() {
         assert!(matches!(
-            parse(&["feedback", "crash on exit", "--kind", "bug", "--severity", "high"]).command,
+            parse(&[
+                "feedback",
+                "crash on exit",
+                "--kind",
+                "bug",
+                "--severity",
+                "high"
+            ])
+            .command,
             Some(Command::Feedback { .. })
         ));
     }

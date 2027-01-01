@@ -327,6 +327,16 @@ pub mod envkey {
     /// Legacy name of [`HOME`], still honored as a fallback.
     pub const LEGACY_HOME: &str = "SAKANA_HOME";
 
+    /// Environment variable overriding the per-repo state directory
+    /// (`.gamb/patches`, `.gamb/sessions/remote_patch.json`).
+    ///
+    /// Used when the repo's `.gamb` is not writable (e.g. a read-only mount);
+    /// the override is a single directory, not a base prepended to `.gamb`.
+    pub const STATE_DIR: &str = "GAMB_STATE_DIR";
+
+    /// Legacy name of [`STATE_DIR`], still honored as a fallback.
+    pub const LEGACY_STATE_DIR: &str = "SAKANA_STATE_DIR";
+
     /// Environment variable overriding the default model.
     pub const MODEL: &str = "GAMB_MODEL";
 
@@ -376,7 +386,9 @@ pub mod envkey {
     /// the raw value keep their own trimming and validation.
     #[must_use]
     pub fn var_fallback(primary: &str, legacy: &str) -> Option<String> {
-        std::env::var(primary).or_else(|_| std::env::var(legacy)).ok()
+        std::env::var(primary)
+            .or_else(|_| std::env::var(legacy))
+            .ok()
     }
 
     /// Read `primary`, falling back to `legacy` when it is unset.

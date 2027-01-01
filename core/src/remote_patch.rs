@@ -19,16 +19,16 @@ use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
 use tokio::process::Command;
 
-use crate::agent_mode::AgentMode;
 use crate::agent_mode::git_restore_argv;
 use crate::agent_mode::git_snapshot_argv;
+use crate::agent_mode::AgentMode;
 use crate::constants::path::GAMB_DIR;
-use crate::project_config::ConfigError;
 use crate::project_config::global_config_path;
 use crate::project_config::load_raw_runtime_section;
 use crate::project_config::load_runtime_section;
 use crate::project_config::project_config_path;
 use crate::project_config::save_runtime_section;
+use crate::project_config::ConfigError;
 use crate::sidecars::SidecarKind;
 use crate::sidecars::SidecarSpec;
 
@@ -122,6 +122,19 @@ pub struct RemotePatchConfig {
     /// Sidecar turn timeout in seconds.
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    /// Whether consent prompts in the web UI are auto-approved.
+    ///
+    /// The bridge auto-allows by default; `auto_allow = false` in config
+    /// disables modal dismissal (it will then time out on approval).
+    #[serde(default = "default_auto_allow")]
+    pub auto_allow: bool,
+    /// Optional override for the per-repo state directory (`.gamb`).
+    ///
+    /// When set, `patches/` and `sessions/remote_patch.json` live there
+    /// instead of `<cwd>/.gamb`, so a read-only `.gamb` mount can still
+    /// persist remote patches. Falls back to `$GAMB_STATE_DIR`.
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Default for RemotePatchConfig {
@@ -140,6 +153,8 @@ impl Default for RemotePatchConfig {
             include_dirty_diff: true,
             verify_argv: Vec::new(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,
+            auto_allow: true,
+            state_dir: None,
         }
     }
 }
@@ -162,6 +177,33 @@ const fn default_true() -> bool {
 
 const fn default_timeout_secs() -> u64 {
     DEFAULT_TIMEOUT_SECS
+}
+
+const fn default_auto_allow() -> bool {
+    true
+}
+
+/// Resolve the per-repo state directory for `cwd`.
+///
+/// Prefers the ambient `$GAMB_STATE_DIR` (or legacy `$SAKANA_STATE_DIR`),
+/// then the config's [`RemotePatchConfig::state_dir`], then `<cwd>/.gamb`.
+/// The env var is checked first so a single process-wide override always
+/// wins over any per-config value, matching how `$GAMB_HOME` takes
+/// precedence over the default `~/.gamb`.
+#[must_use]
+pub fn state_dir_for(cwd: &Path, cfg: &RemotePatchConfig) -> PathBuf {
+    if let Some(dir) = crate::constants::envkey::var_os_fallback(
+        crate::constants::envkey::STATE_DIR,
+        crate::constants::envkey::LEGACY_STATE_DIR,
+    ) {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if let Some(dir) = cfg.state_dir.as_ref().filter(|d| !d.as_os_str().is_empty()) {
+        return dir.clone();
+    }
+    cwd.join(GAMB_DIR)
 }
 
 impl RemotePatchConfig {
@@ -224,9 +266,8 @@ impl RemotePatchConfig {
         let get_str = |key: &str| -> Option<String> {
             table.get(key).and_then(|v| v.as_str()).map(str::to_owned)
         };
-        let get_bool = |key: &str| -> Option<bool> {
-            table.get(key).and_then(toml::Value::as_bool)
-        };
+        let get_bool =
+            |key: &str| -> Option<bool> { table.get(key).and_then(toml::Value::as_bool) };
         let get_u64 = |key: &str| -> Option<u64> {
             table
                 .get(key)
@@ -265,14 +306,20 @@ impl RemotePatchConfig {
         if let Some(v) = get_bool("include_dirty_diff") {
             self.include_dirty_diff = v;
         }
+        if let Some(v) = get_bool("auto_allow") {
+            self.auto_allow = v;
+        }
+        if let Some(v) = get_str("state_dir") {
+            self.state_dir = Some(PathBuf::from(v));
+        }
         if let Some(v) = get_u64("timeout_secs") {
             self.timeout_secs = v;
         }
         if let Some(arr) = table.get("verify_argv").and_then(toml::Value::as_array) {
-            let items: Vec<String> =
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
+            let items: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
             if items.len() == arr.len() {
                 self.verify_argv = items;
             }
@@ -296,7 +343,9 @@ pub struct RepoContext {
     pub dirty_diff: Option<String>,
 }
 
-/// Persisted remote conversation state stored under `<cwd>/.gamb/sessions/remote_patch.json`.
+/// Persisted remote conversation state stored under `<state_dir>/sessions/remote_patch.json`.
+///
+/// The state dir defaults to `<cwd>/.gamb`; see [`state_dir_for`].
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RemotePatchSession {
     pub conversation_url: Option<String>,
@@ -312,6 +361,9 @@ pub struct BridgeRequest {
     pub prompt: String,
     pub timeout_secs: u64,
     pub selectors_path: Option<PathBuf>,
+    /// Whether the bridge auto-approves consent/approval prompts.
+    #[serde(default = "default_auto_allow")]
+    pub auto_allow: bool,
 }
 
 /// Single JSON-line response read from the CDP bridge sidecar's stdout.
@@ -355,7 +407,9 @@ pub async fn collect_repo_context(
     let is_dirty = !status.trim().is_empty();
 
     let dirty_diff = if is_dirty && include_dirty_diff {
-        let raw = run_git_capture(cwd, &["diff", "HEAD"]).await.unwrap_or_default();
+        let raw = run_git_capture(cwd, &["diff", "HEAD"])
+            .await
+            .unwrap_or_default();
         if raw.trim().is_empty() {
             None
         } else if raw.len() > MAX_INLINE_DIFF_BYTES {
@@ -387,14 +441,14 @@ pub async fn collect_repo_context(
 
 /// Format the delegation prompt sent to the remote web assistant.
 #[must_use]
-pub fn build_delegation_prompt(
-    task: &str,
-    ctx: &RepoContext,
-    continuing_thread: bool,
-) -> String {
+pub fn build_delegation_prompt(task: &str, ctx: &RepoContext, continuing_thread: bool) -> String {
     let mut out = String::new();
     if continuing_thread {
-        let _ = writeln!(out, "Continue working on repository `{}` (branch `{}`, HEAD `{}`).", ctx.remote_url, ctx.branch, ctx.head_sha);
+        let _ = writeln!(
+            out,
+            "Continue working on repository `{}` (branch `{}`, HEAD `{}`).",
+            ctx.remote_url, ctx.branch, ctx.head_sha
+        );
     } else {
         let _ = writeln!(out, "Repository context:");
         let _ = writeln!(out, "- Remote ({}): {}", ctx.remote_name, ctx.remote_url);
@@ -404,7 +458,10 @@ pub fn build_delegation_prompt(
     }
 
     if let Some(ref diff) = ctx.dirty_diff {
-        let _ = writeln!(out, "\nLocal uncommitted changes on top of base commit:\n```diff\n{diff}\n```");
+        let _ = writeln!(
+            out,
+            "\nLocal uncommitted changes on top of base commit:\n```diff\n{diff}\n```"
+        );
     }
 
     let _ = writeln!(out, "\nTask:\n{}", task.trim());
@@ -479,12 +536,15 @@ fn contains_unified_diff(text: &str) -> bool {
 /// # Errors
 /// Returns an error if no sidecar script or executable is configured or if the
 /// resulting spec fails validation.
-pub fn build_sidecar_spec(
-    cfg: &RemotePatchConfig,
-    cwd: &Path,
-) -> Result<SidecarSpec, String> {
+pub fn build_sidecar_spec(cfg: &RemotePatchConfig, cwd: &Path) -> Result<SidecarSpec, String> {
     let mut env = BTreeMap::new();
-    for key in ["PATH", "HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "NODE_PATH"] {
+    for key in [
+        "PATH",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_RUNTIME_DIR",
+        "NODE_PATH",
+    ] {
         if let Ok(val) = std::env::var(key) {
             env.insert(key.to_owned(), val);
         }
@@ -583,9 +643,12 @@ pub async fn invoke_cdp_bridge(
     request: &BridgeRequest,
 ) -> Result<BridgeResponse, String> {
     let mut cmd = spec.to_command()?;
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn CDP sidecar `{}`: {e}", spec.program.display()))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "failed to spawn CDP sidecar `{}`: {e}",
+            spec.program.display()
+        )
+    })?;
 
     let mut stdin = child
         .stdin
@@ -706,6 +769,141 @@ pub async fn verify_patch_file(
     run_argv_checked(cwd, stat_prog, &stat_args).await
 }
 
+/// Save a `.patch` file under `<state_dir>/patches/<timestamp>.patch`.
+///
+/// `state_dir` should come from [`state_dir_for`] so a read-only `<cwd>/.gamb`
+/// mount can still persist patches when `$GAMB_STATE_DIR` is set.
+///
+/// # Errors
+/// Returns an error if creating the directory or writing the file fails.
+pub fn save_patch_artifact(state_dir: &Path, patch_text: &str) -> Result<PathBuf, String> {
+    let dir = state_dir.join("patches");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create patches dir: {e}"))?;
+    let ts = jiff::Timestamp::now().as_second();
+    let path = dir.join(format!("remote-{ts}.patch"));
+    std::fs::write(&path, patch_text).map_err(|e| format!("write patch file: {e}"))?;
+    Ok(path)
+}
+
+/// Try to fix a malformed unified patch returned by a remote model.
+///
+/// `git apply` rejects patched hunks whose header promises more lines
+/// than the body contains (e.g. `@@ -38,5 +38,5 @@` with only 4 body
+/// lines). This rewrites each hunk header's old/new line counts from the
+/// actual body: count ` `, `-`, and `+` lines (ignoring `\\` continuations).
+///
+/// Returns the corrected patch when at least one hunk was adjusted, or
+/// `None` when the patch is already consistent (or is not a parseable
+/// unified diff). Purely textual — lines are never added or removed, so
+/// it cannot invent content the model did not send.
+#[must_use]
+pub fn repair_hunk_headers(patch_text: &str) -> Option<String> {
+    let lines: Vec<&str> = patch_text.split('\n').collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            // Parse "@@ -a,b +c,d @@ ..." — old/new start and counts.
+            let mut parts = rest.split(" @@");
+            let header = parts.next()?;
+            let after = parts.next().unwrap_or("");
+            let (old_part, new_part) = header.split_once(' ')?;
+            let (old_start, old_declared) = split_range(old_part.strip_prefix('-')?)?;
+            let (new_start, new_declared) = split_range(new_part.strip_prefix('+')?)?;
+            // Scan the body until the next @@, diff, file marker, or EOF.
+            let mut j = i + 1;
+            let mut old_count = 0usize;
+            let mut new_count = 0usize;
+            while j < lines.len() {
+                let b = lines[j];
+                if b.starts_with("@@ ")
+                    || b.starts_with("diff --git ")
+                    || b.starts_with("--- ")
+                    || b.starts_with("+++ ")
+                {
+                    break;
+                }
+                if let Some(c) = b.chars().next() {
+                    match c {
+                        ' ' => {
+                            old_count += 1;
+                            new_count += 1;
+                        }
+                        '-' => old_count += 1,
+                        '+' => new_count += 1,
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            if old_declared != old_count as u64 || new_declared != new_count as u64 {
+                changed = true;
+                out.push(format!(
+                    "@@ -{old_start},{old_count} +{new_start},{new_count} @@{after}"
+                ));
+            } else {
+                out.push(line.to_owned());
+            }
+            // Preserve the hunk body verbatim.
+            out.extend(lines[i + 1..j].iter().map(|l| (*l).to_owned()));
+            i = j;
+        } else {
+            out.push(line.to_owned());
+            i += 1;
+        }
+    }
+    changed.then(|| out.join("\n"))
+}
+
+/// Split a `start` or `start,count` range token.
+fn split_range(token: &str) -> Option<(u64, u64)> {
+    match token.split_once(',') {
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((token.parse().ok()?, 1)),
+    }
+}
+
+/// Verify a patch and, when the only failure is hunk header line counts,
+/// retry with a repaired copy.
+///
+/// Returns `(stat_output, repaired_text)`: `repaired_text` is `Some` when
+/// the original failed but the count-corrected version passed
+/// `git apply --check`. This salvages truncated model output (e.g.
+/// `@@ -38,5 +38,5 @@` with only 4 body lines) without ever adding
+/// lines the model did not send.
+///
+/// # Errors
+/// Returns an error when neither the original nor a repaired copy passes.
+pub async fn verify_patch_file_repaired(
+    cwd: &Path,
+    patch_path: &Path,
+    three_way: bool,
+) -> Result<(String, Option<String>), String> {
+    match verify_patch_file(cwd, patch_path, three_way).await {
+        Ok(stat) => Ok((stat, None)),
+        Err(_) => {
+            let raw = std::fs::read_to_string(patch_path).map_err(|e| e.to_string())?;
+            let repaired = repair_hunk_headers(&raw).ok_or_else(|| {
+                format!("patch verification failed and no hunk-header repair was possible: {patch_path:?}")
+            })?;
+            if repaired == raw {
+                return Err(format!("patch verification failed: {patch_path:?}"));
+            }
+            let repaired_path = {
+                let mut p = patch_path.to_path_buf();
+                p.set_extension("repaired.patch");
+                std::fs::write(&p, &repaired).map_err(|e| e.to_string())?;
+                p
+            };
+            let stat = verify_patch_file(cwd, &repaired_path, three_way).await?;
+            let _ = std::fs::remove_file(&repaired_path);
+            Ok((stat, Some(repaired)))
+        }
+    }
+}
+
 /// Apply a verified patch file with optional `git stash create` snapshot and
 /// post-apply verification command (rolling back on failure).
 ///
@@ -738,8 +936,9 @@ pub async fn apply_patch_file(
 
     // Pre-apply working tree: record untracked file bytes so a rollback
     // restores files the patch deleted and re-creates ones the patch added.
-    let pre_apply_status =
-        run_git_capture(cwd, &["status", "--porcelain"]).await.unwrap_or_default();
+    let pre_apply_status = run_git_capture(cwd, &["status", "--porcelain"])
+        .await
+        .unwrap_or_default();
     let pre_apply_untracked: BTreeMap<PathBuf, Vec<u8>> =
         parse_porcelain_untracked(cwd, &pre_apply_status);
 
@@ -773,8 +972,9 @@ pub async fn apply_patch_file(
                 rolled_back = rolled_back || reverse_ok;
             } else if cfg.snapshot_before {
                 // Clean tree: HEAD is the only anchor.
-                let head_ok =
-                    run_git_capture(cwd, &["checkout", "HEAD", "--", "."]).await.is_ok();
+                let head_ok = run_git_capture(cwd, &["checkout", "HEAD", "--", "."])
+                    .await
+                    .is_ok();
                 let _ = restore_pre_apply_untracked(cwd, &pre_apply_untracked);
                 rolled_back = reverse_ok || head_ok;
             } else {
@@ -798,19 +998,6 @@ pub async fn apply_patch_file(
         rolled_back: false,
         verify_error: None,
     })
-}
-
-/// Save a `.patch` file under `<cwd>/.gamb/patches/<timestamp>.patch`.
-///
-/// # Errors
-/// Returns an error if creating the directory or writing the file fails.
-pub fn save_patch_artifact(cwd: &Path, patch_text: &str) -> Result<PathBuf, String> {
-    let dir = cwd.join(GAMB_DIR).join("patches");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create patches dir: {e}"))?;
-    let ts = jiff::Timestamp::now().as_second();
-    let path = dir.join(format!("remote-{ts}.patch"));
-    std::fs::write(&path, patch_text).map_err(|e| format!("write patch file: {e}"))?;
-    Ok(path)
 }
 
 /// Build shell-free `git apply --reverse` argv for undoing a patch while
@@ -870,22 +1057,29 @@ fn restore_pre_apply_untracked(
     Ok(())
 }
 
-/// Load persisted remote session state for `cwd`.
+/// Load persisted remote session state from `<state_dir>/sessions/remote_patch.json`.
+///
+/// Missing or unparseable files return the default session; state is
+/// best-effort until a patch is received.
 #[must_use]
-pub fn load_session(cwd: &Path) -> RemotePatchSession {
-    let path = cwd.join(GAMB_DIR).join(SESSION_FILE_REL);
+pub fn load_session(state_dir: &Path) -> RemotePatchSession {
+    let path = state_dir.join(SESSION_FILE_REL);
     std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default()
 }
 
-/// Persist remote session state for `cwd`.
+/// Persist remote session state to `<state_dir>/sessions/remote_patch.json`.
+///
+/// Callers are expected to have resolved `state_dir` via
+/// [`state_dir_for`] so a writable override is used when `<cwd>/.gamb`
+/// is read-only.
 ///
 /// # Errors
 /// Returns an error if writing the session JSON file fails.
-pub fn save_session(cwd: &Path, session: &RemotePatchSession) -> Result<(), String> {
-    let path = cwd.join(GAMB_DIR).join(SESSION_FILE_REL);
+pub fn save_session(state_dir: &Path, session: &RemotePatchSession) -> Result<(), String> {
+    let path = state_dir.join(SESSION_FILE_REL);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create sessions dir: {e}"))?;
     }
@@ -1039,11 +1233,14 @@ mod tests {
             verify_argv: vec!["cargo".to_owned(), "check".to_owned()],
             ..RemotePatchConfig::default()
         };
-        let raw: toml::Value = toml::from_str(
-            "[runtime.remote_patch]\nsidecar_script = \"/project/bridge.mjs\"\n",
-        )
-        .unwrap();
-        base.merge_from_raw(raw.get("runtime").and_then(|r| r.get("remote_patch")).unwrap());
+        let raw: toml::Value =
+            toml::from_str("[runtime.remote_patch]\nsidecar_script = \"/project/bridge.mjs\"\n")
+                .unwrap();
+        base.merge_from_raw(
+            raw.get("runtime")
+                .and_then(|r| r.get("remote_patch"))
+                .unwrap(),
+        );
         assert_eq!(base.mode, PatchApplyMode::Auto);
         assert_eq!(base.cdp_endpoint, "http://127.0.0.1:9222");
         assert_eq!(base.verify_argv, vec!["cargo", "check"]);
@@ -1058,7 +1255,10 @@ mod tests {
     fn builds_reverse_apply_argv() {
         let (prog, args) = reverse_apply_argv(Path::new("/tmp/test.patch"), true);
         assert_eq!(prog, "git");
-        assert_eq!(args, vec!["apply", "--reverse", "--3way", "/tmp/test.patch"]);
+        assert_eq!(
+            args,
+            vec!["apply", "--reverse", "--3way", "/tmp/test.patch"]
+        );
         let (_, args) = reverse_apply_argv(Path::new("/tmp/test.patch"), false);
         assert_eq!(args, vec!["apply", "--reverse", "/tmp/test.patch"]);
     }
@@ -1111,8 +1311,14 @@ mod tests {
             .expect("apply+rollback should return outcome");
         assert!(outcome.verify_error.is_some());
         assert!(outcome.rolled_back);
-        assert!(!cwd.join("new.txt").exists(), "added file must be removed on rollback");
-        assert_eq!(std::fs::read_to_string(cwd.join("base.txt")).unwrap(), "base\n");
+        assert!(
+            !cwd.join("new.txt").exists(),
+            "added file must be removed on rollback"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("base.txt")).unwrap(),
+            "base\n"
+        );
     }
 
     #[tokio::test]
@@ -1149,6 +1355,80 @@ mod tests {
             .expect("apply+rollback should return outcome");
         assert!(outcome.verify_error.is_some());
         assert!(outcome.rolled_back);
-        assert_eq!(std::fs::read_to_string(cwd.join("base.txt")).unwrap(), "base\n");
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("base.txt")).unwrap(),
+            "base\n"
+        );
+    }
+
+    #[test]
+    fn repair_hunk_headers_fixes_overstated_counts() {
+        // The exact malformed hunk from the live README diff run: header
+        // promises 5/5 but the body has only 4 lines (3 context + 1 add).
+        let patch = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -38,5 +38,5 @@\n context\n context\n context\n+fixed\n";
+        let repaired = repair_hunk_headers(patch).expect("bad counts must be repaired");
+        assert!(repaired.contains("@@ -38,3 +38,4 @@"), "{repaired}");
+        // Body lines are never added or removed.
+        assert_eq!(repaired.lines().count(), patch.lines().count());
+        assert!(repaired.contains("+fixed"));
+    }
+
+    #[test]
+    fn repair_hunk_headers_leaves_consistent_patch_alone() {
+        let patch =
+            "diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-old\n+new\n";
+        assert!(repair_hunk_headers(patch).is_none());
+        assert!(repair_hunk_headers("not a patch at all").is_none());
+    }
+
+    #[test]
+    fn state_dir_for_prefers_env_then_config_then_cwd() {
+        let cwd = Path::new("/repo");
+        let mut cfg = RemotePatchConfig::default();
+        assert_eq!(state_dir_for(cwd, &cfg), Path::new("/repo/.gamb"));
+
+        cfg.state_dir = Some(PathBuf::from("/cfg/state"));
+        assert_eq!(state_dir_for(cwd, &cfg), Path::new("/cfg/state"));
+
+        std::env::set_var(crate::constants::envkey::STATE_DIR, "/env/state");
+        assert_eq!(state_dir_for(cwd, &cfg), Path::new("/env/state"));
+        std::env::remove_var(crate::constants::envkey::STATE_DIR);
+        assert_eq!(state_dir_for(cwd, &cfg), Path::new("/cfg/state"));
+    }
+
+    #[tokio::test]
+    async fn verify_patch_file_repaired_salvages_bad_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        assert!(git(&["config", "user.email", "t@t"]).status.success());
+        assert!(git(&["config", "user.name", "t"]).status.success());
+        std::fs::write(cwd.join("base.txt"), "one\ntwo\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-qm", "init"]).status.success());
+
+        // Header declares 2/2 but body is 2 context + 1 add (needs 2/3).
+        let patch = "diff --git a/base.txt b/base.txt\n--- a/base.txt\n+++ b/base.txt\n@@ -1,2 +1,2 @@\n one\n+fixed\n two\n";
+        let patch_path = cwd.join("bad.patch");
+        std::fs::write(&patch_path, patch).unwrap();
+        assert!(verify_patch_file(cwd, &patch_path, false).await.is_err());
+
+        let (stat, repaired) = verify_patch_file_repaired(cwd, &patch_path, false)
+            .await
+            .expect("repaired patch should verify");
+        assert!(!stat.is_empty());
+        let repaired = repaired.expect("repair should be reported");
+        assert!(repaired.contains("@@ -1,2 +1,3 @@"), "{repaired}");
+        assert!(
+            !cwd.join("bad.repaired.patch").exists(),
+            "temp file should be cleaned up"
+        );
     }
 }

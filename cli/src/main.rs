@@ -20,9 +20,9 @@
 mod auth;
 mod cli;
 mod doctor;
+mod feedback;
 mod headless;
 mod history;
-mod feedback;
 mod licenses;
 mod logger;
 mod module;
@@ -94,10 +94,7 @@ async fn run(args: Cli) -> Result<()> {
         || has_non_empty_env("SAKANA_BASE_URL")
         || has_non_empty_env("GAMB_API_KEY")
         || has_non_empty_env("SAKANA_API_KEY");
-    let model_ref = args
-        .model
-        .as_deref()
-        .and_then(providers::ModelRef::parse);
+    let model_ref = args.model.as_deref().and_then(providers::ModelRef::parse);
     let pool: Vec<String> = if !args.pool.is_empty() {
         args.pool
             .iter()
@@ -127,8 +124,11 @@ async fn run(args: Cli) -> Result<()> {
                 ready.then_some(p.id)
             })
             .or_else(|| {
-                pool.first()
-                    .and_then(|spec| spawn::resolve_pool_entry(spec, &saved).ok().map(|(p, _, _)| p.id))
+                pool.first().and_then(|spec| {
+                    spawn::resolve_pool_entry(spec, &saved)
+                        .ok()
+                        .map(|(p, _, _)| p.id)
+                })
             })
     } else if let Some(id) = saved
         .provider
@@ -154,13 +154,14 @@ async fn run(args: Cli) -> Result<()> {
         .unwrap_or_else(|| providers::active().clone());
     model_catalog::select_provider(&effective_provider.id);
     let (saved_model, saved_effort) = saved.model_for(provider.as_deref());
-    let default_model = effective_provider
-        .default_model()
-        .unwrap_or(if effective_provider.is_loopback() {
-            "local"
-        } else {
-            DEFAULT_MODEL
-        });
+    let default_model =
+        effective_provider
+            .default_model()
+            .unwrap_or(if effective_provider.is_loopback() {
+                "local"
+            } else {
+                DEFAULT_MODEL
+            });
     let flag_model = model_ref
         .as_ref()
         .map(|mr| mr.model.clone())
@@ -188,9 +189,7 @@ async fn run(args: Cli) -> Result<()> {
     );
     let harness = match args.harness.as_deref() {
         Some(raw) => sakanacode_core::harness::HarnessProfile::parse(raw).ok_or_else(|| {
-            anyhow::anyhow!(
-                "unknown harness `{raw}` (expected: gamb, pi, codex, claude, agy)"
-            )
+            anyhow::anyhow!("unknown harness `{raw}` (expected: gamb, pi, codex, claude, agy)")
         })?,
         None => sakanacode_core::harness::HarnessProfile::Gamb,
     };
@@ -219,8 +218,7 @@ async fn run(args: Cli) -> Result<()> {
     let mode = args.sandbox_mode();
     let allow_network = !args.deny_network;
     let engine = args.engine.clone().or_else(|| {
-        (harness == sakanacode_core::harness::HarnessProfile::Antigravity)
-            .then(|| "agy".to_owned())
+        (harness == sakanacode_core::harness::HarnessProfile::Antigravity).then(|| "agy".to_owned())
     });
     // `-p [PROMPT]` is the exec shorthand; clap rejects combining it with a
     // subcommand, so it never replaces one.
@@ -345,6 +343,7 @@ async fn run(args: Cli) -> Result<()> {
             remote_script,
             no_snapshot,
             apply_file,
+            state_dir,
         }) => {
             remote_patch::run(
                 &cwd,
@@ -364,6 +363,7 @@ async fn run(args: Cli) -> Result<()> {
                     remote_script,
                     no_snapshot,
                     apply_file,
+                    state_dir,
                 },
                 mode == PermissionMode::ReadOnly,
             )

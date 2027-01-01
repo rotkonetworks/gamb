@@ -28,6 +28,31 @@ struct AcpClient {
     next_id: u64,
 }
 
+/// Build the `mcpServers` payload for `session/new`.
+///
+/// The ACP child session (e.g. `agy acp`) only inherits tools the client
+/// advertises, so gamb advertises its own `gamb-mcp` server — the same
+/// stdio JSON-RPC adapter behind the `gamb_run` and `gamb_delegate` tools.
+/// Discovery mirrors `gamb-mcp`'s own `resolve_gamb_bin`: prefer
+/// `~/.local/bin/gamb-mcp` when present, else fall back to PATH lookup.
+fn session_mcp_servers() -> Value {
+    let command = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .and_then(|home| {
+            let local = home.join(".local/bin/gamb-mcp");
+            local.is_file().then_some(local)
+        })
+        .map_or_else(
+            || "gamb-mcp".to_owned(),
+            |p| p.to_string_lossy().into_owned(),
+        );
+    json!([{
+        "name": "gamb-mcp",
+        "command": command,
+        "args": [],
+    }])
+}
+
 impl AcpClient {
     async fn start(command: &str, args: &[String], cwd: &std::path::Path) -> Result<Self> {
         let mut child = Command::new(command)
@@ -57,17 +82,19 @@ impl AcpClient {
             next_id: 1,
         };
 
-        let init_id = client.send_request(
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": {
-                    "name": "gamb",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }),
-        ).await?;
+        let init_id = client
+            .send_request(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {
+                        "name": "gamb",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }),
+            )
+            .await?;
         let _ = client.wait_response(init_id).await?;
 
         let new_id = client
@@ -75,7 +102,7 @@ impl AcpClient {
                 "session/new",
                 json!({
                     "cwd": cwd.to_string_lossy(),
-                    "mcpServers": [],
+                    "mcpServers": session_mcp_servers(),
                 }),
             )
             .await?;
@@ -137,7 +164,9 @@ impl AcpClient {
                 return Ok(val.get("result").cloned().unwrap_or(Value::Null));
             }
         }
-        Err(anyhow!("ACP server exited before replying to id={target_id}"))
+        Err(anyhow!(
+            "ACP server exited before replying to id={target_id}"
+        ))
     }
 
     async fn handle_server_request(&mut self, req: &Value, read_only: bool) -> Result<()> {
@@ -189,11 +218,7 @@ impl AcpClient {
 
     async fn shutdown(mut self) {
         drop(self.stdin);
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.child.wait(),
-        )
-        .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait()).await;
         let _ = self.child.kill().await;
     }
 }
@@ -315,7 +340,14 @@ fn handle_session_update(
                 })
                 .unwrap_or_default();
             started_tools.insert(call_id.clone(), true);
-            session.emit(sub_id, EventMsg::ToolCallBegin { call_id, tool, args });
+            session.emit(
+                sub_id,
+                EventMsg::ToolCallBegin {
+                    call_id,
+                    tool,
+                    args,
+                },
+            );
         }
         "tool_call_update" => {
             let call_id = update
@@ -495,7 +527,16 @@ pub async fn run_loop(
                 }
                 let cancel = CancellationToken::new();
                 let c = client.as_mut().expect("started just above");
-                match run_prompt_turn(c, &session, &submission.id, &input, Some(&mut rx_sub), &cancel).await {
+                match run_prompt_turn(
+                    c,
+                    &session,
+                    &submission.id,
+                    &input,
+                    Some(&mut rx_sub),
+                    &cancel,
+                )
+                .await
+                {
                     Ok(true) => break,
                     Ok(false) => {}
                     Err(error) => {

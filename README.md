@@ -9,7 +9,7 @@ Forked from [`SakanaAI/SakanaCode`](https://github.com/SakanaAI/SakanaCode)
 
 ## What's inside
 
-- **OS armor (single authority layer):** `bwrap` + Landlock + seccomp wraps
+- **OS armor (single authority layer):** `bwrap` + Landlock + seccomp wrap
   `zish` directly; host-opened trace fd (`fd 3`) flows read-only into `zish`.
 - **Local OSS inference wire:** OpenAI `/v1/chat/completions` backend,
   loopback-only context discovery (`llama-server`, `ollama`, `vllm`, `sglang`),

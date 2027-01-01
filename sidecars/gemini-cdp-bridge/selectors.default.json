@@ -24,5 +24,37 @@
     "pre code.language-diff",
     "pre code.language-patch",
     "pre code"
+  ],
+  "consentAllow": [
+    "button[aria-label*='Allow' i]",
+    "button[aria-label*='Approve' i]",
+    "button[aria-label*='Run' i]",
+    "button[aria-label*='Continue' i]",
+    "button[data-test-id*='allow' i]",
+    "button[data-test-id*='approve' i]",
+    "[role='button'][aria-label*='Allow' i]"
+  ],
+  "consentAllowTexts": [
+    "Allow all",
+    "Allow once",
+    "Allow",
+    "Approve",
+    "Run command",
+    "Run",
+    "Continue",
+    "Confirm",
+    "Yes, allow",
+    "OK"
+  ],
+  "consentDismiss": [
+    "button[aria-label*='Dismiss' i]",
+    "button[aria-label*='Close' i]",
+    "button[aria-label*='Got it' i]",
+    "button[data-test-id*='dismiss' i]"
+  ],
+  "consentDismissTexts": [
+    "Got it",
+    "Dismiss",
+    "Close"
   ]
 }

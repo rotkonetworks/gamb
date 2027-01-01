@@ -8,14 +8,10 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use anyhow::bail;
 use anyhow::Context;
 use anyhow::Result;
-use anyhow::bail;
 use sakanacode_core::agent_mode::AgentMode;
-use sakanacode_core::remote_patch::BridgeRequest;
-use sakanacode_core::remote_patch::BridgeTransport;
-use sakanacode_core::remote_patch::PatchApplyMode;
-use sakanacode_core::remote_patch::RemotePatchConfig;
 use sakanacode_core::remote_patch::apply_patch_file;
 use sakanacode_core::remote_patch::build_delegation_prompt;
 use sakanacode_core::remote_patch::build_sidecar_spec;
@@ -25,7 +21,12 @@ use sakanacode_core::remote_patch::invoke_cdp_bridge;
 use sakanacode_core::remote_patch::load_session;
 use sakanacode_core::remote_patch::save_patch_artifact;
 use sakanacode_core::remote_patch::save_session;
-use sakanacode_core::remote_patch::verify_patch_file;
+use sakanacode_core::remote_patch::state_dir_for;
+use sakanacode_core::remote_patch::verify_patch_file_repaired;
+use sakanacode_core::remote_patch::BridgeRequest;
+use sakanacode_core::remote_patch::BridgeTransport;
+use sakanacode_core::remote_patch::PatchApplyMode;
+use sakanacode_core::remote_patch::RemotePatchConfig;
 
 use crate::cli::DelegateMode;
 
@@ -47,6 +48,7 @@ pub struct DelegateArgs {
     pub remote_script: Option<String>,
     pub no_snapshot: bool,
     pub apply_file: Option<PathBuf>,
+    pub state_dir: Option<PathBuf>,
 }
 
 /// Run `gamb delegate`.
@@ -97,6 +99,13 @@ pub async fn run(cwd: &Path, args: DelegateArgs, read_only: bool) -> Result<()> 
     if args.no_snapshot {
         cfg.snapshot_before = false;
     }
+    if let Some(state_dir) = args.state_dir {
+        cfg.state_dir = Some(state_dir);
+    }
+
+    // Resolve once, after all overrides, so session/patch persistence uses a
+    // writable dir even when `<cwd>/.gamb` is read-only.
+    let state_dir = state_dir_for(cwd, &cfg);
 
     let agent_mode = if read_only {
         AgentMode::Plan
@@ -105,7 +114,7 @@ pub async fn run(cwd: &Path, args: DelegateArgs, read_only: bool) -> Result<()> 
     };
 
     if let Some(patch_path) = args.apply_file {
-        return handle_patch_file(cwd, &patch_path, &cfg, agent_mode).await;
+        return handle_patch_file_with_state(cwd, &patch_path, &cfg, &state_dir, agent_mode).await;
     }
 
     let task = read_task_prompt(args.prompt)?;
@@ -114,7 +123,7 @@ pub async fn run(cwd: &Path, args: DelegateArgs, read_only: bool) -> Result<()> 
         .map_err(anyhow::Error::msg)
         .context("failed to collect git repository context")?;
 
-    let mut session = load_session(cwd);
+    let mut session = load_session(&state_dir);
     let conversation_url = if args.continue_thread {
         session.conversation_url.clone()
     } else {
@@ -133,6 +142,7 @@ pub async fn run(cwd: &Path, args: DelegateArgs, read_only: bool) -> Result<()> 
         prompt: full_prompt,
         timeout_secs: cfg.timeout_secs,
         selectors_path: cfg.selectors_path.clone(),
+        auto_allow: cfg.auto_allow,
     };
 
     eprintln!(
@@ -163,35 +173,61 @@ pub async fn run(cwd: &Path, args: DelegateArgs, read_only: bool) -> Result<()> 
     };
 
     let Some(patch_text) = patch_text else {
-        let _ = save_session(cwd, &session);
+        let _ = save_session(&state_dir, &session);
         eprintln!("gamb delegate: no unified diff (.patch) found in response.");
         return Ok(());
     };
 
-    let patch_path = save_patch_artifact(cwd, &patch_text)
+    let patch_path = save_patch_artifact(&state_dir, &patch_text)
         .map_err(anyhow::Error::msg)
         .context("failed to save .patch artifact")?;
     session.last_patch_path = Some(patch_path.clone());
-    let _ = save_session(cwd, &session);
+    let _ = save_session(&state_dir, &session);
 
     eprintln!("gamb delegate: saved patch to {}", patch_path.display());
-    handle_patch_file(cwd, &patch_path, &cfg, agent_mode).await
+    handle_patch_file_with_state(cwd, &patch_path, &cfg, &state_dir, agent_mode).await
 }
 
-async fn handle_patch_file(
+#[allow(clippy::too_many_arguments)]
+async fn handle_patch_file_with_state(
     cwd: &Path,
     patch_path: &Path,
     cfg: &RemotePatchConfig,
+    state_dir: &Path,
     agent_mode: AgentMode,
 ) -> Result<()> {
-    let stat = verify_patch_file(cwd, patch_path, cfg.three_way)
+    let (stat, repaired) = verify_patch_file_repaired(cwd, patch_path, cfg.three_way)
         .await
         .map_err(anyhow::Error::msg)
         .context("patch verification (`git apply --check`) failed")?;
 
     eprintln!("Patch check passed:\n{stat}");
 
+    if let Some(repaired_text) = repaired {
+        // Persist the repaired copy as the canonical artifact before apply.
+        let repaired_path = save_patch_artifact(state_dir, &repaired_text)
+            .map_err(anyhow::Error::msg)
+            .context("failed to save repaired .patch artifact")?;
+        eprintln!(
+            "gamb delegate: repaired hunk header counts; using {}",
+            repaired_path.display()
+        );
+        return handle_patch_file_inner(cwd, &repaired_path, cfg, agent_mode).await;
+    }
+
+    handle_patch_file_inner(cwd, patch_path, cfg, agent_mode).await
+}
+
+async fn handle_patch_file_inner(
+    cwd: &Path,
+    patch_path: &Path,
+    cfg: &RemotePatchConfig,
+    agent_mode: AgentMode,
+) -> Result<()> {
     let effective_mode = if agent_mode == AgentMode::Plan {
+        PatchApplyMode::SaveOnly
+    } else if cfg.mode == PatchApplyMode::Ask && !std::io::stdin().is_terminal() {
+        // Headless: never block on a prompt (EOF would silently skip).
         PatchApplyMode::SaveOnly
     } else {
         cfg.mode
