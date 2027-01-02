@@ -116,7 +116,7 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "model",
-        aliases: &[],
+        aliases: &["models"],
         desc: "Switch the model and reasoning effort",
         needs_idle: true,
         run: model::run,
@@ -772,6 +772,10 @@ mod tests {
         assert!(app.should_quit);
         assert_eq!(selected_name("/q", 0, &[]).as_deref(), Some("exit"));
         assert_eq!(selected_name("/quit", 0, &[]).as_deref(), Some("exit"));
+        assert_eq!(selected_name("/models", 0, &[]).as_deref(), Some("model"));
+        let mut model_app = mk();
+        model_app.run_slash("models", "");
+        assert!(model_app.modal.is_some());
         // The row is the command's own, with the alias in its description.
         let row: String = render("/q", 0, &[])[0]
             .spans

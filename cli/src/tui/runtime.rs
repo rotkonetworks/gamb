@@ -46,6 +46,10 @@ struct Runtime {
     term_rx: mpsc::UnboundedReceiver<CtEvent>,
     /// Model discovery's one answer; `None` once it has arrived or failed.
     models_rx: Option<oneshot::Receiver<Vec<String>>>,
+    /// In-flight loopback `POST /v1/models/load` hot-swap response.
+    model_load_rx: Option<oneshot::Receiver<Result<String, String>>>,
+    /// Last model name active or requested on the backend.
+    last_loaded_model: String,
     /// Background self-update reports (see [`crate::update::spawn_background`]);
     /// `None` once the update task has ended, or never started.
     update_rx: Option<mpsc::Receiver<crate::update::Status>>,
@@ -207,6 +211,24 @@ impl Runtime {
                     self.app.set_known_models(models, saved.as_deref());
                 }
             },
+            loaded = async { self.model_load_rx.as_mut().expect("guarded").await },
+                if self.model_load_rx.is_some() =>
+            {
+                self.model_load_rx = None;
+                match loaded {
+                    Ok(Ok(msg)) => {
+                        if !msg.is_empty() {
+                            self.app.note(msg);
+                        }
+                        self.models_rx = Some(super::spawn_model_discovery(self.app.provider()));
+                    }
+                    Ok(Err(err)) => {
+                        self.last_loaded_model.clear();
+                        self.app.note(format!("· Server model load failed: {err}"));
+                    }
+                    Err(_) => {}
+                }
+            },
             maybe_update = async { self.update_rx.as_mut().expect("guarded").recv().await },
                 if self.update_rx.is_some() => match maybe_update {
                 Some(status) => self.app.set_update(status),
@@ -267,6 +289,15 @@ impl Runtime {
             // conversation, keeping the session id so the transcript context
             // carries over.
             Request::Restart => {
+                let target_model = self.app.client_settings().model;
+                if target_model != self.last_loaded_model {
+                    if let Some(rx) = super::spawn_model_load(self.app.provider(), target_model.clone()) {
+                        self.app
+                            .note(format!("· Requesting server to load {target_model}…"));
+                        self.model_load_rx = Some(rx);
+                        self.last_loaded_model = target_model;
+                    }
+                }
                 self.respawn_with(self.client()?).await;
             }
             Request::Login => self.login().await?,
@@ -947,6 +978,7 @@ pub(super) async fn run(
     if !app.pool().is_empty() {
         super::spawn_pool_model_discovery(app.pool().to_vec());
     }
+    let last_loaded_model = app.client_settings().model;
     let mut rt = Runtime {
         app,
         convo,
@@ -956,6 +988,8 @@ pub(super) async fn run(
         input,
         term_rx,
         models_rx,
+        model_load_rx: None,
+        last_loaded_model,
         update_rx: Some(crate::update::spawn_background()),
         quota_rx: None,
         tick: tokio::time::interval(Duration::from_millis(90)),

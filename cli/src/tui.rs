@@ -85,6 +85,91 @@ pub(crate) fn spawn_model_discovery(provider_id: Option<&str>) -> oneshot::Recei
     models_rx
 }
 
+/// Ask a loopback OpenAI-compatible router (such as `glimmer-rdna4 router`) to
+/// swap `model` into VRAM via `POST {base_url}/models/load`. Returns `None` for
+/// non-loopback providers so cloud endpoints are never probed.
+pub(crate) fn spawn_model_load(
+    provider_id: Option<&str>,
+    model: String,
+) -> Option<oneshot::Receiver<Result<String, String>>> {
+    let provider = resolve_provider(provider_id);
+    if !provider.is_loopback() {
+        return None;
+    }
+    let url = format!("{}/models/load", provider.base_url.trim_end_matches('/'));
+    let api_key = api_key_for(&provider);
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let client = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(200))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(Err(format!("client error: {e}")));
+                return;
+            }
+        };
+        let payload = serde_json::json!({ "model": model }).to_string();
+        let mut req = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(payload);
+        if !api_key.trim().is_empty() {
+            req = req.bearer_auth(api_key.trim());
+        }
+        let res = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(Err(format!("model load request failed: {e}")));
+                return;
+            }
+        };
+        let status = res.status();
+        // Plain vLLM / llama.cpp / Radiance backends without a router return 404/405/501.
+        if matches!(status.as_u16(), 404 | 405 | 501) {
+            let _ = tx.send(Ok(String::new()));
+            return;
+        }
+        let bytes = res.bytes().await.unwrap_or_default();
+        if !status.is_success() {
+            let msg = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            let _ = tx.send(Err(msg));
+            return;
+        }
+        let val = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+        let load_status = val
+            .as_ref()
+            .and_then(|v| v.get("status"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if load_status == "already_loaded" {
+            let _ = tx.send(Ok(String::new()));
+            return;
+        }
+        let elapsed_ms = val
+            .as_ref()
+            .and_then(|v| v.get("elapsed_ms"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let note = if elapsed_ms > 0 {
+            format!("· Server loaded {model} ({:.1}s)", elapsed_ms as f64 / 1000.0)
+        } else {
+            format!("· Server loaded {model}")
+        };
+        let _ = tx.send(Ok(note));
+    });
+    Some(rx)
+}
+
 /// Background-refresh live model catalogs for every authenticated provider in
 /// a multi-provider pool so `provider_models` stays warm across failovers.
 pub(crate) fn spawn_pool_model_discovery(pool_specs: Vec<String>) {
