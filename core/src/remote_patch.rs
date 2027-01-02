@@ -8,12 +8,19 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::fs::OpenOptions;
+use std::fs::TryLockError;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde::Serialize;
+use sha2::Digest;
+use sha2::Sha256;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
@@ -36,6 +43,7 @@ const DEFAULT_CDP_ENDPOINT: &str = "http://127.0.0.1:9222";
 const DEFAULT_TARGET_URL: &str = "https://gemini.google.com/u/1/app?pageId=none";
 const DEFAULT_REMOTE_NAME: &str = "origin";
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_MAX_CONCURRENT_TABS: usize = 4;
 const MAX_INLINE_DIFF_BYTES: usize = 32 * 1024;
 const SESSION_FILE_REL: &str = "sessions/remote_patch.json";
 
@@ -128,6 +136,12 @@ pub struct RemotePatchConfig {
     /// disables modal dismissal (it will then time out on approval).
     #[serde(default = "default_auto_allow")]
     pub auto_allow: bool,
+    /// Open a dedicated background CDP tab per request and close it on finish.
+    #[serde(default = "default_true")]
+    pub new_tab: bool,
+    /// Maximum concurrent CDP tabs allowed per endpoint across processes.
+    #[serde(default = "default_max_concurrent_tabs")]
+    pub max_concurrent_tabs: usize,
     /// Optional override for the per-repo state directory (`.gamb`).
     ///
     /// When set, `patches/` and `sessions/remote_patch.json` live there
@@ -154,6 +168,8 @@ impl Default for RemotePatchConfig {
             verify_argv: Vec::new(),
             timeout_secs: DEFAULT_TIMEOUT_SECS,
             auto_allow: true,
+            new_tab: true,
+            max_concurrent_tabs: DEFAULT_MAX_CONCURRENT_TABS,
             state_dir: None,
         }
     }
@@ -181,6 +197,10 @@ const fn default_timeout_secs() -> u64 {
 
 const fn default_auto_allow() -> bool {
     true
+}
+
+const fn default_max_concurrent_tabs() -> usize {
+    DEFAULT_MAX_CONCURRENT_TABS
 }
 
 /// Resolve the per-repo state directory for `cwd`.
@@ -309,6 +329,14 @@ impl RemotePatchConfig {
         if let Some(v) = get_bool("auto_allow") {
             self.auto_allow = v;
         }
+        if let Some(v) = get_bool("new_tab") {
+            self.new_tab = v;
+        }
+        if let Some(v) = get_u64("max_concurrent_tabs") {
+            self.max_concurrent_tabs = usize::try_from(v)
+                .unwrap_or(DEFAULT_MAX_CONCURRENT_TABS)
+                .clamp(1, 16);
+        }
         if let Some(v) = get_str("state_dir") {
             self.state_dir = Some(PathBuf::from(v));
         }
@@ -364,6 +392,9 @@ pub struct BridgeRequest {
     /// Whether the bridge auto-approves consent/approval prompts.
     #[serde(default = "default_auto_allow")]
     pub auto_allow: bool,
+    /// Open a dedicated background CDP tab for this request and close it when done.
+    #[serde(default = "default_true")]
+    pub new_tab: bool,
 }
 
 /// Single JSON-line response read from the CDP bridge sidecar's stdout.
@@ -407,7 +438,7 @@ pub async fn collect_repo_context(
     let is_dirty = !status.trim().is_empty();
 
     let dirty_diff = if is_dirty && include_dirty_diff {
-        let raw = run_git_capture(cwd, &["diff", "HEAD"])
+        let raw = run_git_capture(cwd, &["diff", "-U3", "HEAD"])
             .await
             .unwrap_or_default();
         if raw.trim().is_empty() {
@@ -470,7 +501,8 @@ pub fn build_delegation_prompt(task: &str, ctx: &RepoContext, continuing_thread:
         "\nOutput requirements:\n\
          1. Clone or fetch the repository at the branch/commit above and implement the task.\n\
          2. Include a brief plain-text summary of what changed and any verification steps.\n\
-         3. Always emit the complete changes as a single standard unified git patch inside a ```diff fenced block (`diff --git a/... b/...` with paths relative to repo root) so `git apply --3way` succeeds cleanly against the base commit."
+         3. Always emit the complete changes as a single standard unified git patch inside a ```diff fenced block (`diff --git a/... b/...` with paths relative to repo root) so `git apply --3way` succeeds cleanly against the base commit.\n\
+         4. Do NOT install toolchains (rustup, cargo, zig, npm) or run slow full builds in the remote container; inspect the source files directly and emit a clean unified diff — local verification runs automatically after git apply."
     );
     out
 }
@@ -777,10 +809,47 @@ pub async fn verify_patch_file(
 /// # Errors
 /// Returns an error if creating the directory or writing the file fails.
 pub fn save_patch_artifact(state_dir: &Path, patch_text: &str) -> Result<PathBuf, String> {
+    save_patch_artifact_named(state_dir, "remote", patch_text)
+}
+
+/// Save a patch artifact under `<state_dir>/patches/` with a collision-safe name.
+///
+/// Sanitizes `label` to `[a-z0-9_-]` and appends millisecond timestamp plus a
+/// monotonic counter so parallel swarm workers never overwrite each other.
+///
+/// # Errors
+/// Returns an error if creating the directory or writing the file fails.
+pub fn save_patch_artifact_named(
+    state_dir: &Path,
+    label: &str,
+    patch_text: &str,
+) -> Result<PathBuf, String> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
     let dir = state_dir.join("patches");
     std::fs::create_dir_all(&dir).map_err(|e| format!("create patches dir: {e}"))?;
-    let ts = jiff::Timestamp::now().as_second();
-    let path = dir.join(format!("remote-{ts}.patch"));
+    let clean_label: String = label
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(40)
+        .collect();
+    let slug = if clean_label.trim_matches('-').is_empty() {
+        "remote"
+    } else {
+        clean_label.trim_matches('-')
+    };
+    let ts_ms = jiff::Timestamp::now().as_millisecond();
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("{slug}-{ts_ms}-{pid}-{seq}.patch"));
     std::fs::write(&path, patch_text).map_err(|e| format!("write patch file: {e}"))?;
     Ok(path)
 }
@@ -1079,13 +1148,143 @@ pub fn load_session(state_dir: &Path) -> RemotePatchSession {
 /// # Errors
 /// Returns an error if writing the session JSON file fails.
 pub fn save_session(state_dir: &Path, session: &RemotePatchSession) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let path = state_dir.join(SESSION_FILE_REL);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create sessions dir: {e}"))?;
-    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "session path has no parent directory".to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("create sessions dir: {e}"))?;
     let body = serde_json::to_string_pretty(session)
         .map_err(|e| format!("serialize remote session: {e}"))?;
-    std::fs::write(&path, body).map_err(|e| format!("write remote session: {e}"))
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".remote_patch.{pid}.{seq}.tmp"));
+    std::fs::write(&tmp, body).map_err(|e| format!("write temp remote session: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename remote session: {e}")
+    })
+}
+
+/// Held cross-process lock representing one active tab slot on a CDP endpoint.
+#[derive(Debug)]
+pub struct CdpSlotGuard {
+    file: std::fs::File,
+    slot_index: usize,
+    path: PathBuf,
+}
+
+impl CdpSlotGuard {
+    /// Zero-based slot index acquired in the endpoint's lock pool.
+    #[must_use]
+    pub fn slot_index(&self) -> usize {
+        self.slot_index
+    }
+
+    /// Filesystem path of the held lock file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CdpSlotGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Resolve a writable directory for cross-process CDP tab slot locks.
+#[must_use]
+pub fn default_cdp_slots_dir() -> PathBuf {
+    if let Ok(state_dir) = std::env::var("GAMB_STATE_DIR") {
+        let trimmed = state_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("cdp-slots");
+        }
+    }
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = runtime_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("gamb-cdp-slots");
+        }
+    }
+    std::env::temp_dir().join("gamb-cdp-slots")
+}
+
+/// Acquire one cross-process tab slot for `endpoint` in the default slot pool.
+///
+/// # Errors
+/// Returns an error if creating the lock directory fails or no slot frees up
+/// before `timeout`.
+pub async fn acquire_cdp_slot(
+    endpoint: &str,
+    max_slots: usize,
+    timeout: Duration,
+) -> Result<CdpSlotGuard, String> {
+    let root = default_cdp_slots_dir();
+    acquire_cdp_slot_in(&root, endpoint, max_slots, timeout).await
+}
+
+/// Acquire one cross-process tab slot for `endpoint` under `slots_root`.
+///
+/// # Errors
+/// Returns an error if creating the lock directory fails or no slot frees up
+/// before `timeout`.
+pub async fn acquire_cdp_slot_in(
+    slots_root: &Path,
+    endpoint: &str,
+    max_slots: usize,
+    timeout: Duration,
+) -> Result<CdpSlotGuard, String> {
+    let limit = max_slots.clamp(1, 16);
+    let endpoint_key = endpoint_hash(endpoint);
+    let dir = slots_root.join(endpoint_key);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("create CDP slot dir {}: {e}", dir.display()))?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        for slot in 0..limit {
+            let path = dir.join(format!("slot-{slot}.lock"));
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(|e| format!("open CDP slot lock {}: {e}", path.display()))?;
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(CdpSlotGuard {
+                        file,
+                        slot_index: slot,
+                        path,
+                    });
+                }
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Error(e)) => {
+                    return Err(format!("lock CDP slot {}: {e}", path.display()));
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for a free CDP tab slot on {endpoint} (max_concurrent_tabs={limit})"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+fn endpoint_hash(endpoint: &str) -> String {
+    let digest = Sha256::digest(endpoint.trim().as_bytes());
+    let mut hex = String::with_capacity(12);
+    for byte in &digest[..6] {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 async fn run_git_capture(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -1430,5 +1629,81 @@ mod tests {
             !cwd.join("bad.repaired.patch").exists(),
             "temp file should be cleaned up"
         );
+    }
+
+    #[test]
+    fn bridge_request_and_config_default_new_tab_true() {
+        let cfg = RemotePatchConfig::default();
+        assert!(cfg.new_tab);
+        assert_eq!(cfg.max_concurrent_tabs, 4);
+
+        let raw = r#"{"cdp_endpoint":"http://127.0.0.1:9222","target_url":"https://example.com","conversation_url":null,"prompt":"hi","timeout_secs":30,"selectors_path":null}"#;
+        let req: BridgeRequest = serde_json::from_str(raw).unwrap();
+        assert!(req.new_tab);
+    }
+
+    #[test]
+    fn save_patch_artifact_named_is_collision_safe_and_sanitized() {
+        let dir = tempfile::tempdir().unwrap();
+        let p1 = save_patch_artifact_named(dir.path(), "Task 1 / Foo!", "diff 1").unwrap();
+        let p2 = save_patch_artifact_named(dir.path(), "Task 1 / Foo!", "diff 2").unwrap();
+        assert_ne!(p1, p2);
+        let name1 = p1.file_name().unwrap().to_str().unwrap();
+        let pid_seg = format!("-{}-", std::process::id());
+        assert!(name1.starts_with("task-1---foo-"), "{name1}");
+        assert!(name1.contains(&pid_seg), "{name1}");
+        assert_eq!(std::fs::read_to_string(&p1).unwrap(), "diff 1");
+        assert_eq!(std::fs::read_to_string(&p2).unwrap(), "diff 2");
+    }
+
+    #[test]
+    fn save_session_writes_atomically_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = RemotePatchSession {
+            conversation_url: Some("https://gemini.google.com/u/0/app/abc".to_owned()),
+            last_patch_path: Some(dir.path().join("patches/one.patch")),
+        };
+        save_session(dir.path(), &session).unwrap();
+        let loaded = load_session(dir.path());
+        assert_eq!(loaded, session);
+        let entries: Vec<_> = std::fs::read_dir(dir.path().join("sessions"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(entries, vec!["remote_patch.json"]);
+    }
+
+    #[tokio::test]
+    async fn cdp_slot_pool_limits_concurrency_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep1 = "http://127.0.0.1:9222";
+        let ep2 = "http://127.0.0.1:9223";
+
+        let s1 = acquire_cdp_slot_in(dir.path(), ep1, 2, Duration::from_millis(200))
+            .await
+            .unwrap();
+        let s2 = acquire_cdp_slot_in(dir.path(), ep1, 2, Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_ne!(s1.slot_index(), s2.slot_index());
+
+        let blocked = acquire_cdp_slot_in(dir.path(), ep1, 2, Duration::from_millis(100)).await;
+        assert!(blocked.is_err());
+
+        // Different endpoint uses its own independent slot pool.
+        let other = acquire_cdp_slot_in(dir.path(), ep2, 1, Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(other.slot_index(), 0);
+
+        let freed_idx = s1.slot_index();
+        drop(s1);
+        let s3 = acquire_cdp_slot_in(dir.path(), ep1, 2, Duration::from_millis(200))
+            .await
+            .unwrap();
+        assert_eq!(s3.slot_index(), freed_idx);
+        drop(s2);
+        drop(s3);
+        drop(other);
     }
 }

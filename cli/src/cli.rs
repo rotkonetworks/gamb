@@ -240,6 +240,11 @@ pub enum Command {
         #[arg(long)]
         app_token: Option<String>,
     },
+    /// Inspect zish asks, bus logs, and session recall.
+    Fleet {
+        #[command(subcommand)]
+        cmd: FleetCmd,
+    },
     /// Delegate a task to a remote web assistant (e.g. gemini.google.com) via
     /// a CDP browser sidecar and apply the returned `.patch` locally.
     Delegate {
@@ -251,9 +256,24 @@ pub enum Command {
         /// Override `[runtime.remote_patch] mode` (`auto`, `ask`, `save-only`).
         #[arg(long, value_enum)]
         mode: Option<DelegateMode>,
-        /// Override Chromium DevTools Protocol endpoint (default `http://127.0.0.1:9222`).
+        /// Override Chromium DevTools Protocol endpoint (repeatable for swarm round-robin; default `http://127.0.0.1:9222`).
+        #[arg(long = "cdp", value_name = "URL")]
+        cdp: Vec<String>,
+        /// Open a dedicated background CDP tab per request and close it on finish (default).
         #[arg(long)]
-        cdp: Option<String>,
+        new_tab: bool,
+        /// Reuse an existing CDP tab instead of opening a dedicated background tab.
+        #[arg(long, conflicts_with = "new_tab")]
+        reuse_tab: bool,
+        /// Override max concurrent tabs per CDP endpoint across terminals (default 4).
+        #[arg(long, value_name = "N")]
+        max_tabs: Option<usize>,
+        /// Swarm multiple tasks concurrently in `save-only` mode using background tabs (repeatable).
+        #[arg(long = "task", value_name = "PROMPT")]
+        tasks: Vec<String>,
+        /// Max parallel background tabs when swarming `--task` items (clamped `1..=8`).
+        #[arg(long, default_value_t = 3)]
+        concurrency: usize,
         /// Override initial remote web app URL.
         #[arg(long)]
         url: Option<String>,
@@ -354,6 +374,39 @@ pub enum WorkerCmd {
         /// Optional remote command to execute instead of an interactive shell.
         #[arg(long)]
         exec: Option<String>,
+    },
+}
+
+/// `gamb fleet …`: inspect zish asks, bus logs, and session recall.
+#[derive(Debug, Subcommand)]
+pub enum FleetCmd {
+    /// List pending `zish ask` escalation prompts.
+    Asks {
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
+    /// Answer a pending `zish ask` prompt atomically.
+    Answer {
+        id: String,
+        response: Vec<String>,
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
+    /// List `zish bus` channels, or read messages from a channel.
+    Bus {
+        channel: Option<String>,
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
+    /// Search local session transcripts using SQLite FTS5.
+    Recall {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
     },
 }
 
@@ -1093,5 +1146,139 @@ mod tests {
             .command,
             Some(Command::Feedback { .. })
         ));
+    }
+
+    #[test]
+    fn fleet_commands_parse() {
+        match parse(&["fleet", "asks", "--dir", "/tmp/asks"]).command {
+            Some(Command::Fleet {
+                cmd: FleetCmd::Asks { dir },
+            }) => assert_eq!(dir, Some(PathBuf::from("/tmp/asks"))),
+            other => panic!("expected Fleet Asks, got {other:?}"),
+        }
+        match parse(&["fleet", "answer", "001", "yes", "ship", "--dir", "/tmp/asks"]).command {
+            Some(Command::Fleet {
+                cmd:
+                    FleetCmd::Answer {
+                        id,
+                        response,
+                        dir,
+                    },
+            }) => {
+                assert_eq!(id, "001");
+                assert_eq!(response, vec!["yes", "ship"]);
+                assert_eq!(dir, Some(PathBuf::from("/tmp/asks")));
+            }
+            other => panic!("expected Fleet Answer, got {other:?}"),
+        }
+        match parse(&["fleet", "bus"]).command {
+            Some(Command::Fleet {
+                cmd:
+                    FleetCmd::Bus {
+                        channel,
+                        after,
+                        limit,
+                        dir,
+                    },
+            }) => {
+                assert!(channel.is_none());
+                assert!(after.is_none());
+                assert_eq!(limit, 30);
+                assert!(dir.is_none());
+            }
+            other => panic!("expected Fleet Bus list, got {other:?}"),
+        }
+        match parse(&[
+            "fleet",
+            "bus",
+            "tasks",
+            "--after",
+            "0001-000",
+            "--limit",
+            "5",
+            "--dir",
+            "/tmp/bus",
+        ])
+        .command
+        {
+            Some(Command::Fleet {
+                cmd:
+                    FleetCmd::Bus {
+                        channel,
+                        after,
+                        limit,
+                        dir,
+                    },
+            }) => {
+                assert_eq!(channel.as_deref(), Some("tasks"));
+                assert_eq!(after.as_deref(), Some("0001-000"));
+                assert_eq!(limit, 5);
+                assert_eq!(dir, Some(PathBuf::from("/tmp/bus")));
+            }
+            other => panic!("expected Fleet Bus channel, got {other:?}"),
+        }
+        match parse(&["fleet", "recall", "bubblewrap", "--limit", "4"]).command {
+            Some(Command::Fleet {
+                cmd: FleetCmd::Recall { query, limit },
+            }) => {
+                assert_eq!(query, "bubblewrap");
+                assert_eq!(limit, 4);
+            }
+            other => panic!("expected Fleet Recall, got {other:?}"),
+        }
+        assert!(try_parse(&["fleet"]).is_err());
+    }
+
+    #[test]
+    fn delegate_swarm_flags_parse() {
+        let cli = parse(&[
+            "delegate",
+            "--new-tab",
+            "--cdp",
+            "http://127.0.0.1:9222",
+            "--cdp",
+            "http://127.0.0.1:9223",
+            "--concurrency",
+            "2",
+            "--task",
+            "first task",
+            "--task",
+            "second task",
+        ]);
+        match cli.command {
+            Some(Command::Delegate {
+                cdp,
+                new_tab,
+                reuse_tab,
+                max_tabs,
+                tasks,
+                concurrency,
+                ..
+            }) => {
+                assert!(new_tab);
+                assert!(!reuse_tab);
+                assert!(max_tabs.is_none());
+                assert_eq!(cdp, vec!["http://127.0.0.1:9222", "http://127.0.0.1:9223"]);
+                assert_eq!(tasks, vec!["first task", "second task"]);
+                assert_eq!(concurrency, 2);
+            }
+            other => panic!("expected Delegate, got {other:?}"),
+        }
+
+        let reuse = parse(&["delegate", "--reuse-tab", "--max-tabs", "6", "fix bug"]);
+        match reuse.command {
+            Some(Command::Delegate {
+                new_tab,
+                reuse_tab,
+                max_tabs,
+                ..
+            }) => {
+                assert!(!new_tab);
+                assert!(reuse_tab);
+                assert_eq!(max_tabs, Some(6));
+            }
+            other => panic!("expected Delegate, got {other:?}"),
+        }
+        assert!(try_parse(&["delegate", "--new-tab", "--reuse-tab", "x"]).is_err());
     }
 }

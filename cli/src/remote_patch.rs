@@ -7,11 +7,14 @@ use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::bail;
 use anyhow::Context;
 use anyhow::Result;
 use sakanacode_core::agent_mode::AgentMode;
+use sakanacode_core::remote_patch::acquire_cdp_slot;
 use sakanacode_core::remote_patch::apply_patch_file;
 use sakanacode_core::remote_patch::build_delegation_prompt;
 use sakanacode_core::remote_patch::build_sidecar_spec;
@@ -20,6 +23,7 @@ use sakanacode_core::remote_patch::extract_unified_patch;
 use sakanacode_core::remote_patch::invoke_cdp_bridge;
 use sakanacode_core::remote_patch::load_session;
 use sakanacode_core::remote_patch::save_patch_artifact;
+use sakanacode_core::remote_patch::save_patch_artifact_named;
 use sakanacode_core::remote_patch::save_session;
 use sakanacode_core::remote_patch::state_dir_for;
 use sakanacode_core::remote_patch::verify_patch_file_repaired;
@@ -27,6 +31,7 @@ use sakanacode_core::remote_patch::BridgeRequest;
 use sakanacode_core::remote_patch::BridgeTransport;
 use sakanacode_core::remote_patch::PatchApplyMode;
 use sakanacode_core::remote_patch::RemotePatchConfig;
+use tokio::sync::Semaphore;
 
 use crate::cli::DelegateMode;
 
@@ -36,7 +41,12 @@ pub struct DelegateArgs {
     pub prompt: Option<String>,
     pub continue_thread: bool,
     pub mode: Option<DelegateMode>,
-    pub cdp_endpoint: Option<String>,
+    pub cdp_endpoints: Vec<String>,
+    pub new_tab: bool,
+    pub reuse_tab: bool,
+    pub max_tabs: Option<usize>,
+    pub tasks: Vec<String>,
+    pub concurrency: usize,
     pub target_url: Option<String>,
     pub remote_name: Option<String>,
     pub sidecar: Option<PathBuf>,
@@ -61,8 +71,17 @@ pub async fn run(cwd: &Path, args: DelegateArgs, read_only: bool) -> Result<()> 
             DelegateMode::SaveOnly => PatchApplyMode::SaveOnly,
         };
     }
-    if let Some(cdp) = args.cdp_endpoint {
-        cfg.cdp_endpoint = cdp;
+    if let Some(cdp) = args.cdp_endpoints.first() {
+        cfg.cdp_endpoint = cdp.clone();
+    }
+    if args.new_tab {
+        cfg.new_tab = true;
+    }
+    if args.reuse_tab {
+        cfg.new_tab = false;
+    }
+    if let Some(max_tabs) = args.max_tabs {
+        cfg.max_concurrent_tabs = max_tabs.clamp(1, 16);
     }
     if let Some(url) = args.target_url {
         cfg.target_url = url;
@@ -117,6 +136,15 @@ pub async fn run(cwd: &Path, args: DelegateArgs, read_only: bool) -> Result<()> 
         return handle_patch_file_with_state(cwd, &patch_path, &cfg, &state_dir, agent_mode).await;
     }
 
+    if !args.tasks.is_empty() {
+        let endpoints = if args.cdp_endpoints.is_empty() {
+            vec![cfg.cdp_endpoint.clone()]
+        } else {
+            args.cdp_endpoints.clone()
+        };
+        return run_swarm(cwd, &cfg, &state_dir, &args.tasks, &endpoints, args.concurrency).await;
+    }
+
     let task = read_task_prompt(args.prompt)?;
     let ctx = collect_repo_context(cwd, &cfg.remote_name, cfg.include_dirty_diff)
         .await
@@ -143,6 +171,7 @@ pub async fn run(cwd: &Path, args: DelegateArgs, read_only: bool) -> Result<()> 
         timeout_secs: cfg.timeout_secs,
         selectors_path: cfg.selectors_path.clone(),
         auto_allow: cfg.auto_allow,
+        new_tab: cfg.new_tab,
     };
 
     eprintln!(
@@ -153,10 +182,26 @@ pub async fn run(cwd: &Path, args: DelegateArgs, read_only: bool) -> Result<()> 
         cfg.cdp_endpoint
     );
 
+    let _slot = acquire_cdp_slot(
+        &req.cdp_endpoint,
+        cfg.max_concurrent_tabs,
+        Duration::from_secs(cfg.timeout_secs),
+    )
+    .await
+    .map_err(anyhow::Error::msg)
+    .context("failed to acquire CDP tab slot")?;
+    eprintln!(
+        "gamb delegate: acquired CDP slot {} on {} (new_tab={})",
+        _slot.slot_index(),
+        req.cdp_endpoint,
+        req.new_tab
+    );
+
     let resp = invoke_cdp_bridge(&spec, &req)
         .await
         .map_err(anyhow::Error::msg)
         .context("CDP bridge turn failed")?;
+    drop(_slot);
 
     if let Some(ref url) = resp.conversation_url {
         session.conversation_url = Some(url.clone());
@@ -318,4 +363,123 @@ fn read_task_prompt(arg: Option<String>) -> Result<String> {
             Ok(buf)
         }
     }
+}
+
+/// Run multiple delegated tasks concurrently in isolated background CDP tabs,
+/// saving verified `.patch` artifacts without mutating the working tree.
+async fn run_swarm(
+    cwd: &Path,
+    cfg: &RemotePatchConfig,
+    state_dir: &Path,
+    tasks: &[String],
+    endpoints: &[String],
+    concurrency: usize,
+) -> Result<()> {
+    let ctx = collect_repo_context(cwd, &cfg.remote_name, cfg.include_dirty_diff)
+        .await
+        .map_err(anyhow::Error::msg)
+        .context("failed to collect git repository context")?;
+    let spec = build_sidecar_spec(cfg, cwd)
+        .map_err(anyhow::Error::msg)
+        .context("failed to prepare CDP sidecar")?;
+
+    let max_parallel = concurrency.clamp(1, 8);
+    let sem = Arc::new(Semaphore::new(max_parallel));
+    eprintln!(
+        "gamb delegate swarm: dispatching {} task(s) (concurrency={}, endpoints={}) in save-only mode ...",
+        tasks.len(),
+        max_parallel,
+        endpoints.len()
+    );
+
+    let mut handles = Vec::with_capacity(tasks.len());
+    for (idx, task) in tasks.iter().enumerate() {
+        let sem = Arc::clone(&sem);
+        let spec = spec.clone();
+        let cfg = cfg.clone();
+        let ctx = ctx.clone();
+        let cwd = cwd.to_path_buf();
+        let state_dir = state_dir.to_path_buf();
+        let task = task.clone();
+        let endpoint = endpoints[idx % endpoints.len()].clone();
+
+        handles.push(tokio::spawn(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|e| format!("semaphore closed: {e}"))?;
+            let label = format!("swarm-{}", idx + 1);
+            eprintln!("gamb delegate [{label}]: starting on {endpoint} (new background tab)");
+            let full_prompt = build_delegation_prompt(&task, &ctx, false);
+            let req = BridgeRequest {
+                cdp_endpoint: endpoint,
+                target_url: cfg.target_url.clone(),
+                conversation_url: None,
+                prompt: full_prompt,
+                timeout_secs: cfg.timeout_secs,
+                selectors_path: cfg.selectors_path.clone(),
+                auto_allow: cfg.auto_allow,
+                new_tab: true,
+            };
+            let _slot = acquire_cdp_slot(
+                &req.cdp_endpoint,
+                cfg.max_concurrent_tabs,
+                Duration::from_secs(cfg.timeout_secs),
+            )
+            .await?;
+            eprintln!(
+                "gamb delegate [{label}]: acquired CDP slot {} on {}",
+                _slot.slot_index(),
+                req.cdp_endpoint
+            );
+            let resp = invoke_cdp_bridge(&spec, &req).await?;
+            drop(_slot);
+            let patch_text = if !resp.patches.is_empty() {
+                resp.patches.join("\n")
+            } else {
+                extract_unified_patch(&resp.text)
+                    .ok_or_else(|| "no unified diff (.patch) found in response".to_owned())?
+            };
+            let raw_path = save_patch_artifact_named(&state_dir, &label, &patch_text)?;
+            let (_stat, repaired) =
+                verify_patch_file_repaired(&cwd, &raw_path, cfg.three_way).await?;
+            let final_path = if let Some(repaired_text) = repaired {
+                save_patch_artifact_named(&state_dir, &format!("{label}-repaired"), &repaired_text)?
+            } else {
+                raw_path
+            };
+            eprintln!("gamb delegate [{label}]: verified {}", final_path.display());
+            Ok::<PathBuf, String>(final_path)
+        }));
+    }
+
+    let mut ok_count = 0usize;
+    let mut results = Vec::with_capacity(handles.len());
+    for (idx, handle) in handles.into_iter().enumerate() {
+        let label = format!("swarm-{}", idx + 1);
+        let outcome = match handle.await {
+            Ok(res) => res,
+            Err(e) => Err(format!("task panicked: {e}")),
+        };
+        if outcome.is_ok() {
+            ok_count += 1;
+        }
+        results.push((label, outcome));
+    }
+
+    println!("Swarm summary ({ok_count}/{} succeeded):", results.len());
+    for (label, outcome) in &results {
+        match outcome {
+            Ok(path) => {
+                println!("  OK   {label}: {}", path.display());
+                println!("       git apply --3way {}", path.display());
+            }
+            Err(err) => println!("  ERR  {label}: {err}"),
+        }
+    }
+
+    if ok_count == 0 {
+        bail!("all {} swarm task(s) failed", results.len());
+    }
+    Ok(())
 }

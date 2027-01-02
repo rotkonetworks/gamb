@@ -400,7 +400,7 @@ async fn tool_gamb_delegate(args: &Value) -> Result<String, String> {
     }
     // Bound the child by the same budget MCP clients use; on timeout the
     // child (and its bridge subprocess) is killed via `kill_on_drop`.
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn gamb: {e}"))?;
     let output =

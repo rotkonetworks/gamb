@@ -21,6 +21,7 @@ mod auth;
 mod cli;
 mod doctor;
 mod feedback;
+mod fleet;
 mod headless;
 mod history;
 mod licenses;
@@ -327,11 +328,17 @@ async fn run(args: Cli) -> Result<()> {
             )
             .await
         }
+        Some(Command::Fleet { cmd }) => fleet::run_fleet(cmd, &cwd, args.json),
         Some(Command::Delegate {
             prompt,
             continue_thread,
             mode: delegate_mode,
             cdp,
+            new_tab,
+            reuse_tab,
+            max_tabs,
+            tasks,
+            concurrency,
             url,
             remote,
             sidecar,
@@ -351,7 +358,12 @@ async fn run(args: Cli) -> Result<()> {
                     prompt,
                     continue_thread,
                     mode: delegate_mode,
-                    cdp_endpoint: cdp,
+                    cdp_endpoints: cdp,
+                    new_tab,
+                    reuse_tab,
+                    max_tabs,
+                    tasks,
+                    concurrency,
                     target_url: url,
                     remote_name: remote,
                     sidecar,

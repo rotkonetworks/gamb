@@ -98,6 +98,7 @@ async function dismissConsent(page, selectors) {
     return await page.evaluate(
       ({ allowTexts, dismissTexts, negative, allowSelectors, dismissSelectors }) => {
         const isVisible = (el) => {
+          if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
           const rect = el.getBoundingClientRect();
           const style = getComputedStyle(el);
           return rect.width > 0 &&
@@ -108,6 +109,15 @@ async function dismissConsent(page, selectors) {
         };
         const labelOf = (el) =>
           (el.getAttribute("aria-label") || el.innerText || el.textContent || "").trim();
+        // Match whole trimmed labels or exact word-bounded short phrases so
+        // "OK" never hits "Notebook" and "Run" never hits "Truncate".
+        const matchesPhrase = (label, needle) => {
+          const norm = label.replace(/\s+/g, " ").trim().toLowerCase();
+          if (norm === needle) return true;
+          if (needle.length <= 3) return false;
+          const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          return new RegExp(`(^|\\s)${escaped}(\\s|$)`, "i").test(norm);
+        };
         // 1) Positive text match on a visible button, most specific first.
         //    Negative labels are rejected first, so "Don't allow" never wins.
         const candidates = Array.from(
@@ -117,7 +127,7 @@ async function dismissConsent(page, selectors) {
           const needle = phrase.toLowerCase();
           const hit = candidates.find((el) => {
             const label = labelOf(el).toLowerCase();
-            if (!label.includes(needle)) return false;
+            if (!matchesPhrase(label, needle)) return false;
             return !negative.some((n) => label.includes(n));
           });
           if (hit) { hit.click(); return true; }
@@ -211,11 +221,47 @@ async function readLatestResponse(page, selectors) {
   );
 }
 
+async function clearComposer(page, composerHandle) {
+  await page.evaluate((el) => {
+    el.focus();
+    if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
+      el.value = "";
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      return;
+    }
+    const existingLen = (el.textContent || "").length;
+    if (existingLen === 0) return;
+    if (existingLen <= 2048) {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.execCommand("delete", false);
+      }
+    }
+    if ((el.textContent || "").length > 0) {
+      if (typeof el.replaceChildren === "function") {
+        el.replaceChildren();
+      } else {
+        el.textContent = "";
+      }
+      el.dispatchEvent(
+        new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }),
+      );
+    }
+  }, composerHandle);
+}
+
 async function insertPrompt(page, composerHandle, prompt) {
-  await composerHandle.focus();
-  // Use execCommand('insertText') or textContent + input event so Angular's
-  // reactive form state updates cleanly without slow per-keystroke typing.
-  const inserted = await page.evaluate(
+  // Always wipe any persisted draft from earlier tabs/sessions first so
+  // inserting a new prompt never concatenates onto stale text.
+  await clearComposer(page, composerHandle);
+  // Use execCommand('insertText') for modest prompts so Angular/Quill updates
+  // cleanly; fall back to O(1) textContent + InputEvent for large prompts so
+  // Quill never stalls the shared renderer thread.
+  await page.evaluate(
     (el, text) => {
       el.focus();
       if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
@@ -223,7 +269,7 @@ async function insertPrompt(page, composerHandle, prompt) {
         el.dispatchEvent(new Event("input", { bubbles: true }));
         return true;
       }
-      const ok = document.execCommand("insertText", false, text);
+      const ok = text.length <= 8192 ? document.execCommand("insertText", false, text) : false;
       if (!ok) {
         el.textContent = text;
         el.dispatchEvent(new InputEvent("input", { bubbles: true, data: text }));
@@ -233,9 +279,6 @@ async function insertPrompt(page, composerHandle, prompt) {
     composerHandle,
     prompt,
   );
-  if (!inserted) {
-    await page.keyboard.type(prompt, { delay: 1 });
-  }
 }
 
 async function runBridge(req) {
@@ -252,26 +295,57 @@ async function runBridge(req) {
   const browser = await puppeteer.connect({
     browserURL: req.cdp_endpoint,
     defaultViewport: null,
+    protocolTimeout: 60000,
   });
 
+  let createdPage = null;
+  let activePage = null;
+  let activeComposer = null;
+  let promptSubmitted = false;
   try {
     // `auto_allow` (BridgeRequest field, default true) gates consent-modal
     // auto-approval. Only ever set to `false` explicitly.
     const autoAllow = req.auto_allow !== false;
     const targetUrl = req.conversation_url || req.target_url;
-    // Reuse an existing page only (never launch/open a window). Prefer a
-    // gemini.google.com page; otherwise reuse the first existing page.
-    let page = (await browser.pages()).find((p) => p.url().startsWith("https://gemini.google.com"));
-    if (!page) {
-      const existing = await browser.pages();
-      if (existing.length === 0) {
-        throw new Error(
-          "No existing Chromium page to attach to: launch Chromium headlessly " +
-            "with --headless=new --remote-debugging-port=9222 " +
-            "--user-data-dir=$HOME/.config/chromium-gamb and log in once.",
-        );
+    let page = null;
+    if (req.new_tab === true) {
+      // Open a dedicated background tab via CDP (never launches a window or
+      // brings a tab to the front) so parallel swarm workers stay isolated.
+      const cdp = await browser.target().createCDPSession();
+      const { targetId } = await cdp.send("Target.createTarget", {
+        url: "about:blank",
+        background: true,
+      });
+      await cdp.detach().catch(() => {});
+      const target = await browser
+        .waitForTarget((t) => t._targetId === targetId, { timeout: 15000 })
+        .catch(async () => {
+          const targets = browser.targets();
+          return targets.find((t) => t._targetId === targetId) || null;
+        });
+      if (!target) {
+        throw new Error(`Timed out attaching to background CDP target ${targetId}`);
       }
-      page = existing[0];
+      page = await target.page();
+      if (!page) {
+        throw new Error(`Background CDP target ${targetId} did not expose a Page`);
+      }
+      createdPage = page;
+    } else {
+      // Reuse an existing page only (never launch/open a window). Prefer a
+      // gemini.google.com page; otherwise reuse the first existing page.
+      page = (await browser.pages()).find((p) => p.url().startsWith("https://gemini.google.com"));
+      if (!page) {
+        const existing = await browser.pages();
+        if (existing.length === 0) {
+          throw new Error(
+            "No existing Chromium page to attach to: launch Chromium headlessly " +
+              "with --headless=new --remote-debugging-port=9222 " +
+              "--user-data-dir=$HOME/.config/chromium-gamb and log in once.",
+          );
+        }
+        page = existing[0];
+      }
     }
     if (isAuthBlockedUrl(page.url())) {
       throw new Error(
@@ -297,30 +371,96 @@ async function runBridge(req) {
     await dismissConsent(page, selectors);
 
     const { handle: composer } = await findFirst(page, selectors.composer, 20000);
+    activePage = page;
+    activeComposer = composer;
     const before = await readLatestResponse(page, selectors);
 
     await insertPrompt(page, composer, req.prompt);
     await new Promise((r) => setTimeout(r, 300));
     await dismissConsent(page, selectors);
 
-    // Prefer clicking the send button; fall back to Enter.
+    // Prefer clicking the send button via DOM click (Puppeteer's handle.click()
+    // hangs waiting for a compositor frame on background tabs).
     const sendBtn = await findFirst(page, selectors.sendButton, 4000).catch(() => null);
     if (sendBtn) {
-      await sendBtn.handle.click();
+      await page.evaluate((el) => el.click(), sendBtn.handle);
+    } else if (req.new_tab === true) {
+      await page.evaluate((el) => {
+        el.focus();
+        el.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Enter",
+            code: "Enter",
+            keyCode: 13,
+            which: 13,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      }, composer);
     } else {
       await page.keyboard.press("Enter");
+    }
+
+    // Fail fast if the prompt never actually sent instead of waiting out the
+    // full turn timeout and leaving an unsent draft persisted in Gemini.
+    const sendCheckDeadline = Date.now() + 8000;
+    while (Date.now() < sendCheckDeadline) {
+      const remainingLen = await page
+        .evaluate(
+          (el) => (el.tagName === "TEXTAREA" || el.tagName === "INPUT" ? el.value : el.innerText || "").trim().length,
+          composer,
+        )
+        .catch(() => 0);
+      const generatingNow = await isAnyVisible(page, selectors.stopButton);
+      const cur = await readLatestResponse(page, selectors).catch(() => before);
+      if (remainingLen === 0 || generatingNow || cur.count > before.count || cur.text !== before.text) {
+        promptSubmitted = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    if (!promptSubmitted) {
+      const remainingLen = await page
+        .evaluate(
+          (el) => (el.tagName === "TEXTAREA" || el.tagName === "INPUT" ? el.value : el.innerText || "").trim().length,
+          composer,
+        )
+        .catch(() => -1);
+      const sendDisabled = sendBtn
+        ? await page
+            .evaluate((el) => Boolean(el.disabled || el.getAttribute("aria-disabled") === "true"), sendBtn.handle)
+            .catch(() => null)
+        : "missing";
+      await clearComposer(page, composer).catch(() => {});
+      throw new Error(
+        `Prompt was not submitted (composer still has ${remainingLen} chars; send button disabled=${sendDisabled})`,
+      );
     }
 
     const timeoutMs = Math.max(15000, (req.timeout_secs || 300) * 1000);
     const deadline = Date.now() + timeoutMs;
     let lastText = "";
     let stableTicks = 0;
+    let consentGraceUntil = 0;
     let latest = { count: before.count, text: "", patches: [] };
+
+    const isConsentCardText = (t) =>
+      /are you sure you want to proceed with this action/i.test(t || "") &&
+      /\bdon't allow\b/i.test(t || "") &&
+      /\ballow\b/i.test(t || "");
 
     while (Date.now() < deadline) {
       // Re-run consent dismissal between every poll (500ms) — a modal can
       // appear mid-generation and freeze the response in an existing node.
-      await dismissConsentLoop(page, selectors, autoAllow);
+      const clickedConsent = await dismissConsentLoop(page, selectors, autoAllow);
+      if (clickedConsent) {
+        // Give Gemini time to resume generation after an Allow click so we
+        // never return the approval card itself as the final answer.
+        consentGraceUntil = Date.now() + 12000;
+        stableTicks = 0;
+        lastText = "";
+      }
       const generating = await isAnyVisible(page, selectors.stopButton);
       latest = await readLatestResponse(page, selectors);
 
@@ -329,7 +469,10 @@ async function runBridge(req) {
       const hasNewResponse =
         latest.count > before.count || (latest.text.length > 0 && latest.text !== before.text);
 
-      if (hasNewResponse && !generating) {
+      // Never treat an un-resumed consent card as a completed response.
+      const waitingAfterConsent = Date.now() < consentGraceUntil || isConsentCardText(latest.text);
+
+      if (hasNewResponse && !generating && !waitingAfterConsent) {
         if (latest.text === lastText && latest.text.length > 0) {
           stableTicks += 1;
           if (stableTicks >= 3) break;
@@ -365,6 +508,12 @@ async function runBridge(req) {
       patches: latest.patches,
     };
   } finally {
+    if (!promptSubmitted && activeComposer && activePage) {
+      await clearComposer(activePage, activeComposer).catch(() => {});
+    }
+    if (createdPage && req.close_tab !== false) {
+      await createdPage.close().catch(() => {});
+    }
     await browser.disconnect();
   }
 }
