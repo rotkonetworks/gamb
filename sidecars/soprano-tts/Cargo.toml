@@ -1,0 +1,18 @@
+[package]
+name = "soprano-tts"
+version = "0.1.0"
+edition = "2021"
+description = "Realtime streaming Soprano-1.1-80M ROCm/HIP text-to-speech sidecar for gamb (zero Python)."
+license = "Apache-2.0"
+
+[[bin]]
+name = "soprano-tts"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6.0.0"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,21 @@
+[package]
+name = "cohere-asr"
+version = "0.1.0"
+edition = "2021"
+description = "Local Cohere Transcribe 2B / Nano ONNX speech-to-text sidecar for gamb (zero Python)."
+license = "Apache-2.0"
+
+[[bin]]
+name = "cohere-asr"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "6.0.0"
+libc = "0.2"
+ndarray = "0.17"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
