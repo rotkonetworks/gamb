@@ -80,21 +80,62 @@ function isAuthBlockedUrl(url) {
 // denying/blocking/cancelling, even if it also contains an allow phrase.
 const CONSENT_NEGATIVE = ["don't", "do not", "deny", "block", "cancel", "reject", "disallow", "never allow"];
 
+// Scroll chat history containers down to the bottom (background-safe, never
+// calls bringToFront) so Angular's infinite-scroller mounts and lays out
+// approval cards and the latest model response below tall prompts.
+async function scrollChatToBottom(page) {
+  try {
+    await page.evaluate(() => {
+      const explicit = Array.from(
+        document.querySelectorAll(
+          'infinite-scroller, .chat-history, [data-test-id="chat-history-container"]',
+        ),
+      );
+      const overflow = Array.from(document.querySelectorAll("*")).filter((el) => {
+        if (el.clientHeight < 200 || el.isContentEditable) return false;
+        if (el.closest?.('[contenteditable="true"]')) return false;
+        const s = getComputedStyle(el);
+        return (
+          (s.overflowY === "auto" || s.overflowY === "scroll") &&
+          el.scrollHeight > el.clientHeight + 50
+        );
+      });
+      const seen = new Set();
+      for (const el of [...explicit, ...overflow]) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        if (el.scrollHeight > el.clientHeight) {
+          el.scrollTop = el.scrollHeight;
+        }
+      }
+      const responses = document.querySelectorAll("model-response");
+      if (responses.length > 0) {
+        responses[responses.length - 1].scrollIntoView({
+          block: "end",
+          inline: "nearest",
+        });
+      }
+    });
+  } catch {
+    // Page navigating / closed — caller polls again.
+  }
+}
+
 /**
  * Dismiss a consent/approval dialog on `page`, clicking only positive
  * allow/confirm buttons (never "Don't allow" / Deny / Block / Cancel).
  *
- * `selectors` may provide `consentAllow` (CSS list), `consentAllowTexts`
- * (preferred phrases, in order), `consentDismiss` (CSS list) and
- * `consentDismissTexts` for benign interstitials. The DOM search is done in
- * page.evaluate so visibility and label matching stay in the page; the
- * negative list is consulted before any positive match. Returns true when a
- * button was clicked.
+ * Scrolls chat containers to the bottom first so off-screen approval cards
+ * below tall prompts are mounted, searches open shadow roots as well as
+ * light DOM in reverse document order (newest card first), and scrolls the
+ * matched button into view before clicking. Returns true when a button was
+ * clicked.
  */
 async function dismissConsent(page, selectors) {
   const allowTexts = selectors.consentAllowTexts || [];
   const dismissTexts = selectors.consentDismissTexts || [];
   try {
+    await scrollChatToBottom(page);
     return await page.evaluate(
       ({ allowTexts, dismissTexts, negative, allowSelectors, dismissSelectors }) => {
         const isVisible = (el) => {
@@ -118,11 +159,36 @@ async function dismissConsent(page, selectors) {
           const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
           return new RegExp(`(^|\\s)${escaped}(\\s|$)`, "i").test(norm);
         };
-        // 1) Positive text match on a visible button, most specific first.
+        const collectAll = (root, selector) => {
+          const out = [];
+          const walk = (node) => {
+            if (!node || !node.querySelectorAll) return;
+            for (const el of node.querySelectorAll(selector)) {
+              out.push(el);
+            }
+            for (const el of node.querySelectorAll("*")) {
+              if (el.shadowRoot) {
+                walk(el.shadowRoot);
+              }
+            }
+          };
+          walk(root);
+          return out;
+        };
+        const clickMatch = (hit) => {
+          hit.scrollIntoView({ block: "center", inline: "nearest" });
+          hit.click();
+          return true;
+        };
+        // 1) Positive text match on a visible button, most specific first,
+        //    searching bottom-to-top so the newest approval card wins.
         //    Negative labels are rejected first, so "Don't allow" never wins.
-        const candidates = Array.from(
-          document.querySelectorAll("button, [role='button'], input[type='button'], input[type='submit']"),
-        ).filter(isVisible);
+        const candidates = collectAll(
+          document,
+          "button, [role='button'], input[type='button'], input[type='submit']",
+        )
+          .filter(isVisible)
+          .reverse();
         for (const phrase of [...allowTexts, ...dismissTexts]) {
           const needle = phrase.toLowerCase();
           const hit = candidates.find((el) => {
@@ -130,14 +196,14 @@ async function dismissConsent(page, selectors) {
             if (!matchesPhrase(label, needle)) return false;
             return !negative.some((n) => label.includes(n));
           });
-          if (hit) { hit.click(); return true; }
+          if (hit) return clickMatch(hit);
         }
-        // 2) CSS selector fallback (also guarded against negative labels).
+        // 2) CSS selector fallback (also bottom-to-top, guarded against negative labels).
         for (const sel of [...allowSelectors, ...dismissSelectors]) {
-          for (const el of Array.from(document.querySelectorAll(sel)).filter(isVisible)) {
+          const hits = collectAll(document, sel).filter(isVisible).reverse();
+          for (const el of hits) {
             if (negative.some((n) => labelOf(el).toLowerCase().includes(n))) continue;
-            el.click();
-            return true;
+            return clickMatch(el);
           }
         }
         return false;
@@ -438,6 +504,8 @@ async function runBridge(req) {
       );
     }
 
+    await scrollChatToBottom(page);
+
     const timeoutMs = Math.max(15000, (req.timeout_secs || 300) * 1000);
     const deadline = Date.now() + timeoutMs;
     let lastText = "";
@@ -451,6 +519,9 @@ async function runBridge(req) {
       /\ballow\b/i.test(t || "");
 
     while (Date.now() < deadline) {
+      // Keep chat scrolled down so off-screen approval cards and newly
+      // streamed responses stay mounted and visible inside the scroller.
+      await scrollChatToBottom(page);
       // Re-run consent dismissal between every poll (500ms) — a modal can
       // appear mid-generation and freeze the response in an existing node.
       const clickedConsent = await dismissConsentLoop(page, selectors, autoAllow);
@@ -486,11 +557,13 @@ async function runBridge(req) {
       }
     }
 
-    // Final sweep: one last consent dismissal, re-read everything (ALL
-    // `pre code` blocks in the last response), then fall back to scanning
+    // Final sweep: scroll down, one last consent dismissal, re-read everything
+    // (ALL `pre code` blocks in the last response), then fall back to scanning
     // the raw `text` for a ```diff / ```patch fence or a bare `diff --git`
     // so `patches` is populated even when the diff is plain markdown text.
+    await scrollChatToBottom(page);
     await dismissConsent(page, selectors);
+    await scrollChatToBottom(page);
     latest = await readLatestResponse(page, selectors).catch(() => latest);
     if (latest.patches.length === 0) {
       const fromText = extractPatchFromText(latest.text);
