@@ -266,11 +266,20 @@ pub fn auto_compact_limit(model_id: Option<&str>, user_override: Option<u64>) ->
 }
 
 fn cache_path() -> Option<PathBuf> {
+    // Tests share the process-wide list: a cache under `GAMB_HOME` /
+    // `SAKANA_HOME` would carry one run's models into the next, or replace the
+    // developer's own.
+    if cfg!(test) {
+        return None;
+    }
     Some(crate::project_config::global_config_dir()?.join(MODELS_CACHE_FILE))
 }
 
 /// The cache path for writing: always under `~/.gamb`, even before it exists.
 fn cache_path_for_write() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     Some(
         crate::project_config::global_config_dir_for_write()?.join(MODELS_CACHE_FILE),
     )
@@ -279,6 +288,9 @@ fn cache_path_for_write() -> Option<PathBuf> {
 /// The pre-rebrand `~/.sakana` cache, consulted only when no `.gamb` cache
 /// has been written yet.
 fn legacy_cache_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
     let home = std::env::home_dir()?;
     Some(home.join(LEGACY_SAKANA_DIR).join(MODELS_CACHE_FILE))
 }

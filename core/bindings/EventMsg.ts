@@ -16,7 +16,8 @@ export type EventMsg = { "type": "turn_started" } | { "type": "agent_message_del
  */
 response_id?: string, } | { "type": "reasoning_summary_delta", item_id: string, summary_index: number, delta: string, } | { "type": "web_search_call", item_id: string, output_index: number, status: string, action?: JsonValue, } | { "type": "tool_call_begin", call_id: string, tool: string, args: string, } | { "type": "tool_call_end", call_id: string, output: string, exit_code: number | null, images: Array<string>, } | { "type": "queue_message_state", client_message_id: string, state: QueueMessageState, } | { "type": "user_message" } & UserInputPayload | { "type": "compacted", tokens_before: number, tokens_after: number, } | { "type": "title_updated", title: string, } | { "type": "token_usage", context_tokens: bigint, 
 /**
- * Model's reported maximum context window; zero when it is unknown.
+ * Model's context window; the agent falls back to its assumed window
+ * when the model is uncataloged.
  */
 context_window: bigint, compact_limit: bigint, last_output_tokens: bigint, total_input_tokens: bigint, total_output_tokens: bigint, 
 /**

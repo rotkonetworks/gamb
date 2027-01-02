@@ -500,7 +500,7 @@ async fn run_prompt_turn(
 
 pub async fn run_loop(
     session: Arc<Session>,
-    mut rx_sub: UnboundedReceiver<Submission>,
+    rx_sub: &mut UnboundedReceiver<Submission>,
     command: String,
     args: Vec<String>,
 ) {
@@ -532,7 +532,7 @@ pub async fn run_loop(
                     &session,
                     &submission.id,
                     &input,
-                    Some(&mut rx_sub),
+                    Some(&mut *rx_sub),
                     &cancel,
                 )
                 .await

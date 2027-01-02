@@ -141,7 +141,17 @@ Be concise, structured, and focused on helping the next LLM seamlessly continue 
 
     /// Token budget for recent user messages kept verbatim in the compacted
     /// history. Matches codex's `COMPACT_USER_MESSAGE_MAX_TOKENS`.
+    ///
+    /// Text counts at its estimated size and each attached image at
+    /// [`IMAGE_ATTACHMENT_TOKENS`].
     pub const COMPACT_USER_MESSAGE_MAX_TOKENS: u64 = 20_000;
+
+    /// Estimated tokens one image a user attached takes in a model request.
+    ///
+    /// A flat estimate: an image's cost depends on its dimensions and the
+    /// model, not on its size in bytes. Other attached files count nothing,
+    /// since the message text already names them by path.
+    pub const IMAGE_ATTACHMENT_TOKENS: u64 = 1_500;
 
     /// Tight verbatim user-message budget for small-context (4k-32k) local profiles.
     #[allow(dead_code)]
@@ -648,6 +658,8 @@ pub(crate) mod policy {
         ".aws",
         ".gnupg",
         ".netrc",
+        ".git-credentials",        // `git credential-store`, in plain text
+        ".config/git/credentials", // the same store at its XDG location
         ".config/gh",
         ".config/gcloud",
         ".cargo/credentials",
@@ -688,8 +700,6 @@ pub(crate) mod policy {
         ".sakana",            // pre-rebrand state, still protected
         ".agents/skills",     // project skills are loaded as agent instructions
     ];
-
-    pub const UNMOVABLE_DIR_SUBPATHS: &[&str] = &[".git", ".cargo", ".gamb", ".sakana"];
 
     /// Maximum number of symlink hops allowed while resolving a path.
     ///
