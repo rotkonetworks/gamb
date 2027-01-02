@@ -1,9 +1,11 @@
-/* Zero-grab XInput2 Mouse4 (button 8) push-to-talk daemon for gamb and agy.
+/* Zero-grab XInput2 Mouse4 (button 8) push-to-talk daemon for gamb and agy,
+ * plus Mouse5 (button 9) F6 live-voice toggle for agy.
  *
  * Subscribes to XI_RawButtonPress / XI_RawButtonRelease on the root window
- * without grabbing button 8, so browsers and other apps keep native Back/Mouse4
- * behavior. Only injects keys when the focused terminal window's foreground
- * process group is `gamb` (Ctrl+T) or `agy` (F5 press / release).
+ * without grabbing side buttons, so browsers and other apps keep native Back/
+ * Forward behavior. Only injects keys when the focused terminal window's
+ * foreground process group is `gamb` (Ctrl+T on Mouse4) or `agy` (F5 press /
+ * release on Mouse4, F6 tap on Mouse5).
  *
  * Build:
  *   gcc -O2 -Wall -Wextra -o mouse4-ptt mouse4-ptt.c -lX11 -lXi -lXtst
@@ -29,7 +31,11 @@
 #include <X11/keysym.h>
 
 #define MOUSE4_BUTTON 8
+#define MOUSE5_BUTTON 9
+#define MOUSE4_DEBOUNCE_MS 80
+#define MOUSE5_DEBOUNCE_MS 150
 #define AGY_MIN_HOLD_MS 120
+#define MAX_PROC_DEPTH 4
 
 enum target_kind {
     TARGET_NONE = 0,
@@ -203,25 +209,108 @@ static Window get_active_window(Display *dpy) {
 }
 
 static unsigned long get_window_pid(Display *dpy, Window win) {
-    if (win == None || win == PointerRoot || win == DefaultRootWindow(dpy)) {
+    Atom pid_atom = XInternAtom(dpy, "_NET_WM_PID", False);
+    Window root = DefaultRootWindow(dpy);
+    Window cur = win;
+    for (int depth = 0; depth < 8 && cur != None && cur != PointerRoot && cur != root; ++depth) {
+        Atom actual_type = None;
+        int actual_format = 0;
+        unsigned long nitems = 0, bytes_after = 0;
+        unsigned char *prop = NULL;
+        unsigned long pid = 0;
+
+        if (XGetWindowProperty(dpy, cur, pid_atom, 0, 1, False,
+                               XA_CARDINAL, &actual_type, &actual_format,
+                               &nitems, &bytes_after, &prop) == Success && prop) {
+            if (actual_format == 32 && nitems >= 1) {
+                pid = *(unsigned long *)prop;
+            }
+            XFree(prop);
+        }
+        if (pid != 0) {
+            return pid;
+        }
+        Window parent = None, ret_root = None;
+        Window *children = NULL;
+        unsigned int nchildren = 0;
+        if (!XQueryTree(dpy, cur, &ret_root, &parent, &children, &nchildren)) {
+            break;
+        }
+        if (children) {
+            XFree(children);
+        }
+        cur = parent;
+    }
+    return 0;
+}
+
+struct proc_entry {
+    long pid;
+    long ppid;
+    long tpgid;
+};
+
+static size_t snapshot_procs(struct proc_entry *entries, size_t cap) {
+    DIR *dir = opendir("/proc");
+    if (!dir) {
         return 0;
     }
-    Atom pid_atom = XInternAtom(dpy, "_NET_WM_PID", False);
-    Atom actual_type = None;
-    int actual_format = 0;
-    unsigned long nitems = 0, bytes_after = 0;
-    unsigned char *prop = NULL;
-    unsigned long pid = 0;
-
-    if (XGetWindowProperty(dpy, win, pid_atom, 0, 1, False,
-                           XA_CARDINAL, &actual_type, &actual_format,
-                           &nitems, &bytes_after, &prop) == Success && prop) {
-        if (actual_format == 32 && nitems >= 1) {
-            pid = *(unsigned long *)prop;
+    size_t count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL && count < cap) {
+        if (!is_digits(ent->d_name)) {
+            continue;
         }
-        XFree(prop);
+        long pid = strtol(ent->d_name, NULL, 10);
+        long ppid = -1, pgrp = -1, tpgid = -1;
+        if (read_proc_stat_ids(pid, &ppid, &pgrp, &tpgid) == 0) {
+            entries[count].pid = pid;
+            entries[count].ppid = ppid;
+            entries[count].tpgid = tpgid;
+            count++;
+        }
     }
-    return pid;
+    closedir(dir);
+    return count;
+}
+
+static void scan_descendants(const struct proc_entry *procs, size_t nprocs,
+                             long root_pid, int depth, struct probe_info *info) {
+    if (depth > MAX_PROC_DEPTH || info->target != TARGET_NONE) {
+        return;
+    }
+    for (size_t i = 0; i < nprocs; ++i) {
+        if (procs[i].ppid != root_pid) {
+            continue;
+        }
+        char self_comm[64] = {0};
+        if (read_comm(procs[i].pid, self_comm, sizeof(self_comm)) == 0) {
+            enum target_kind self_target = classify_comm(self_comm);
+            if (self_target != TARGET_NONE) {
+                info->tpgid = procs[i].tpgid > 0 ? procs[i].tpgid : procs[i].pid;
+                snprintf(info->comm, sizeof(info->comm), "%s", self_comm);
+                info->target = self_target;
+                return;
+            }
+        }
+        if (procs[i].tpgid > 0) {
+            char comm[64] = {0};
+            find_comm_for_pgrp(procs[i].tpgid, comm, sizeof(comm));
+            enum target_kind tgt = classify_comm(comm);
+            if (info->tpgid <= 0 || tgt != TARGET_NONE) {
+                info->tpgid = procs[i].tpgid;
+                snprintf(info->comm, sizeof(info->comm), "%s", comm);
+            }
+            if (tgt != TARGET_NONE) {
+                info->target = tgt;
+                return;
+            }
+        }
+        scan_descendants(procs, nprocs, procs[i].pid, depth + 1, info);
+        if (info->target != TARGET_NONE) {
+            return;
+        }
+    }
 }
 
 static struct probe_info detect_focused_target(Display *dpy) {
@@ -230,6 +319,15 @@ static struct probe_info detect_focused_target(Display *dpy) {
     info.tpgid = -1;
     info.win = get_active_window(dpy);
     info.wm_pid = get_window_pid(dpy, info.win);
+    if (info.wm_pid == 0) {
+        Window focus_win = None;
+        int revert = 0;
+        XGetInputFocus(dpy, &focus_win, &revert);
+        if (focus_win != None && focus_win != info.win) {
+            info.win = focus_win;
+            info.wm_pid = get_window_pid(dpy, focus_win);
+        }
+    }
     if (info.wm_pid == 0) {
         return info;
     }
@@ -246,34 +344,14 @@ static struct probe_info detect_focused_target(Display *dpy) {
         }
     }
 
-    /* Scan direct children (terminal's shell) for their PTY foreground tpgid. */
-    DIR *dir = opendir("/proc");
-    if (!dir) {
+    /* Scan descendants (shells and nested subshells) up to MAX_PROC_DEPTH. */
+    struct proc_entry *procs = malloc(4096 * sizeof(*procs));
+    if (!procs) {
         return info;
     }
-    struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL) {
-        if (!is_digits(ent->d_name)) {
-            continue;
-        }
-        long pid = strtol(ent->d_name, NULL, 10);
-        long ppid = -1, pgrp = -1, tpgid = -1;
-        if (read_proc_stat_ids(pid, &ppid, &pgrp, &tpgid) != 0) {
-            continue;
-        }
-        if ((unsigned long)ppid != info.wm_pid || tpgid <= 0) {
-            continue;
-        }
-        char comm[64] = {0};
-        find_comm_for_pgrp(tpgid, comm, sizeof(comm));
-        info.tpgid = tpgid;
-        snprintf(info.comm, sizeof(info.comm), "%s", comm);
-        info.target = classify_comm(comm);
-        if (info.target != TARGET_NONE) {
-            break;
-        }
-    }
-    closedir(dir);
+    size_t nprocs = snapshot_procs(procs, 4096);
+    scan_descendants(procs, nprocs, (long)info.wm_pid, 1, &info);
+    free(procs);
     return info;
 }
 
@@ -284,20 +362,28 @@ static void send_ctrl_t(Display *dpy) {
         return;
     }
     XTestFakeKeyEvent(dpy, ctrl, True, CurrentTime);
+    XSync(dpy, False);
+    sleep_ms(12);
     XTestFakeKeyEvent(dpy, key_t, True, CurrentTime);
+    XSync(dpy, False);
+    sleep_ms(12);
     XTestFakeKeyEvent(dpy, key_t, False, CurrentTime);
+    XSync(dpy, False);
+    sleep_ms(12);
     XTestFakeKeyEvent(dpy, ctrl, False, CurrentTime);
-    XFlush(dpy);
+    XSync(dpy, False);
 }
 
-static void send_f5(Display *dpy) {
-    KeyCode f5 = XKeysymToKeycode(dpy, XK_F5);
-    if (!f5) {
+static void send_key(Display *dpy, KeySym sym) {
+    KeyCode code = XKeysymToKeycode(dpy, sym);
+    if (!code) {
         return;
     }
-    XTestFakeKeyEvent(dpy, f5, True, CurrentTime);
-    XTestFakeKeyEvent(dpy, f5, False, CurrentTime);
-    XFlush(dpy);
+    XTestFakeKeyEvent(dpy, code, True, CurrentTime);
+    XSync(dpy, False);
+    sleep_ms(10);
+    XTestFakeKeyEvent(dpy, code, False, CurrentTime);
+    XSync(dpy, False);
 }
 
 int main(int argc, char **argv) {
@@ -358,9 +444,13 @@ int main(int argc, char **argv) {
     }
     XFlush(dpy);
 
-    int mouse4_held = 0;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+
     int agy_ptt_active = 0;
     uint64_t press_ms = 0;
+    uint64_t last_m4_press_ms = 0;
+    uint64_t last_m5_press_ms = 0;
 
     for (;;) {
         XEvent ev;
@@ -374,29 +464,55 @@ int main(int argc, char **argv) {
         }
         if (cookie->evtype == XI_RawButtonPress) {
             XIRawEvent *raw = (XIRawEvent *)cookie->data;
-            if (raw->detail == MOUSE4_BUTTON && !mouse4_held) {
-                mouse4_held = 1;
-                struct probe_info info = detect_focused_target(dpy);
-                if (info.target == TARGET_GAMB) {
-                    send_ctrl_t(dpy);
-                } else if (info.target == TARGET_AGY) {
-                    send_f5(dpy);
-                    agy_ptt_active = 1;
-                    press_ms = monotonic_ms();
+            uint64_t now = monotonic_ms();
+            if (raw->detail == MOUSE4_BUTTON) {
+                if (now - last_m4_press_ms >= MOUSE4_DEBOUNCE_MS) {
+                    last_m4_press_ms = now;
+                    struct probe_info info = detect_focused_target(dpy);
+                    const char *action = "ignore";
+                    if (info.target == TARGET_GAMB) {
+                        agy_ptt_active = 0;
+                        send_ctrl_t(dpy);
+                        action = "ctrl+t";
+                    } else if (info.target == TARGET_AGY) {
+                        agy_ptt_active = 1;
+                        press_ms = now;
+                        send_key(dpy, XK_F5);
+                        action = "f5-press";
+                    } else {
+                        agy_ptt_active = 0;
+                    }
+                    fprintf(stderr,
+                            "press btn=8 win=0x%lx wm_pid=%lu tpgid=%ld comm=%s target=%s action=%s\n",
+                            (unsigned long)info.win, info.wm_pid, info.tpgid,
+                            info.comm[0] ? info.comm : "?", target_name(info.target), action);
+                }
+            } else if (raw->detail == MOUSE5_BUTTON) {
+                if (now - last_m5_press_ms >= MOUSE5_DEBOUNCE_MS) {
+                    last_m5_press_ms = now;
+                    struct probe_info info = detect_focused_target(dpy);
+                    const char *action = "ignore";
+                    if (info.target == TARGET_AGY) {
+                        send_key(dpy, XK_F6);
+                        action = "f6-tap";
+                    }
+                    fprintf(stderr,
+                            "press btn=9 win=0x%lx wm_pid=%lu tpgid=%ld comm=%s target=%s action=%s\n",
+                            (unsigned long)info.win, info.wm_pid, info.tpgid,
+                            info.comm[0] ? info.comm : "?", target_name(info.target), action);
                 }
             }
         } else if (cookie->evtype == XI_RawButtonRelease) {
             XIRawEvent *raw = (XIRawEvent *)cookie->data;
-            if (raw->detail == MOUSE4_BUTTON) {
-                mouse4_held = 0;
-                if (agy_ptt_active) {
-                    agy_ptt_active = 0;
-                    uint64_t elapsed = monotonic_ms() - press_ms;
-                    if (elapsed < AGY_MIN_HOLD_MS) {
-                        sleep_ms(AGY_MIN_HOLD_MS - elapsed);
-                    }
-                    send_f5(dpy);
+            if (raw->detail == MOUSE4_BUTTON && agy_ptt_active) {
+                agy_ptt_active = 0;
+                uint64_t elapsed = monotonic_ms() - press_ms;
+                if (elapsed < AGY_MIN_HOLD_MS) {
+                    sleep_ms(AGY_MIN_HOLD_MS - elapsed);
                 }
+                send_key(dpy, XK_F5);
+                fprintf(stderr, "release btn=8 target=agy action=f5-release elapsed=%llums\n",
+                        (unsigned long long)elapsed);
             }
         }
         XFreeEventData(dpy, cookie);
