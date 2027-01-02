@@ -20,11 +20,13 @@ mod progress;
 mod render;
 mod runtime;
 mod session_picker;
+mod speak;
 mod status;
 mod terminal;
 mod theme;
 mod toolcard;
 mod ui;
+mod voice;
 mod working;
 
 use std::path::PathBuf;

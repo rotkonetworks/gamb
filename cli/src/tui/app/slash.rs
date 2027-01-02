@@ -185,6 +185,20 @@ pub(super) const COMMANDS: &[SlashCmd] = &[
         run: edit,
     },
     SlashCmd {
+        name: "voice",
+        aliases: &[],
+        desc: "Dictate into the prompt (/voice [ptt|auto|toggle])",
+        needs_idle: false,
+        run: voice,
+    },
+    SlashCmd {
+        name: "speak",
+        aliases: &["tts"],
+        desc: "Toggle realtime GPU voice replies (on|off|stop)",
+        needs_idle: false,
+        run: speak,
+    },
+    SlashCmd {
         name: "clear",
         aliases: &[],
         desc: "Clear the screen and start a new chat",
@@ -300,6 +314,61 @@ fn clear(app: &mut App, _args: &str) {
 /// TUI and opens it, seeded with `args`.
 fn edit(app: &mut App, args: &str) {
     app.request = Some(Request::Edit(args.to_string()));
+}
+
+fn voice(app: &mut App, args: &str) {
+    use super::super::voice::VoiceMode;
+    match args.trim().to_ascii_lowercase().as_str() {
+        "" => app.start_dictation(),
+        "ptt" | "hold" => {
+            app.set_voice_mode(VoiceMode::Ptt);
+            app.note(format!(
+                "· Voice mode: {} ({})",
+                VoiceMode::Ptt.label(),
+                VoiceMode::Ptt.summary()
+            ));
+        }
+        "toggle" | "tap" => {
+            app.set_voice_mode(VoiceMode::Toggle);
+            app.note(format!(
+                "· Voice mode: {} ({})",
+                VoiceMode::Toggle.label(),
+                VoiceMode::Toggle.summary()
+            ));
+        }
+        "auto" | "hybrid" => {
+            app.set_voice_mode(VoiceMode::Auto);
+            app.note(format!(
+                "· Voice mode: {} ({})",
+                VoiceMode::Auto.label(),
+                VoiceMode::Auto.summary()
+            ));
+        }
+        "status" => {
+            let mode = app.voice_mode();
+            app.note(format!(
+                "· Voice mode: {} ({})",
+                mode.label(),
+                mode.summary()
+            ));
+        }
+        other => app.note(format!(
+            "· Usage: /voice [auto|ptt|toggle|status] (got `{other}`)"
+        )),
+    }
+}
+
+fn speak(app: &mut App, args: &str) {
+    match args.trim().to_ascii_lowercase().as_str() {
+        "" | "toggle" => app.toggle_speak(),
+        "on" | "1" | "true" => app.set_speak(true),
+        "off" | "0" | "false" => app.set_speak(false),
+        "stop" | "mute" => {
+            app.stop_speaking();
+            app.note("· Speech stopped".to_owned());
+        }
+        other => app.note(format!("· Usage: /speak [on|off|stop] (got `{other}`)")),
+    }
 }
 
 /// `/resume`: the session selector owns the screen, so `tui::run` runs it.

@@ -14,6 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block as WidgetBlock, Borders, Paragraph, Widget};
 
 use super::super::{theme, ui};
+use super::dictation;
 use super::modes::mode_status;
 use super::slash;
 use super::App;
@@ -23,20 +24,39 @@ use crate::update::Status;
 const COMPOSER_MAX_ROWS: usize = 10;
 
 impl App {
+    /// A cloned composer holding the live dictation preview at the cursor, and
+    /// the byte range of the inserted preview text.
+    fn dictation_preview_composer(&self) -> Option<(super::composer::Composer, Range<usize>)> {
+        let preview = self.dictation.as_ref()?.preview()?;
+        let (before, after) = self.composer.text.split_at(self.composer.cursor);
+        let inserted = dictation::set_off(preview, before, after);
+        if inserted.is_empty() {
+            return None;
+        }
+        Some(self.composer.preview_clone(&inserted))
+    }
+
     /// The composer area's text as wrapped rows at terminal `width`: the
-    /// draft, or the history match shown in its place. The caret and the
-    /// continuation indent take two columns; a third stays free so the cursor
-    /// after a full row is still on screen.
+    /// draft (with live dictation preview if active), or the history match
+    /// shown in its place. The caret and the continuation indent take two
+    /// columns; a third stays free so the cursor after a full row is still on
+    /// screen.
     pub(super) fn composer_rows(&self, width: u16) -> Vec<Range<usize>> {
-        let found = self.history_match();
-        let shown = found.as_ref().map_or(&self.composer, |(entry, _)| entry);
-        shown.rows((width as usize).saturating_sub(3).max(1))
+        let wrap = (width as usize).saturating_sub(3).max(1);
+        if let Some((entry, _)) = self.history_match() {
+            return entry.rows(wrap);
+        }
+        if let Some((entry, _)) = self.dictation_preview_composer() {
+            return entry.rows(wrap);
+        }
+        self.composer.rows(wrap)
     }
 
     /// The slash palette's rows, windowed to `max_rows` around `self.palette_selected`
     /// so tall palettes never overflow short terminals or push the transcript away.
+    /// Hidden while history search or a voice dictation has the keys.
     fn palette_lines_capped(&self, max_rows: usize) -> Vec<Line<'static>> {
-        if self.history_search.is_some() {
+        if self.history_search.is_some() || self.dictation.is_some() {
             return Vec::new();
         }
         let rows = slash::render(&self.composer.text, self.palette_selected, &self.ext_cmds);
@@ -114,6 +134,11 @@ impl App {
         // An open search has the status line's row, and typing goes there.
         if let Some(search) = &self.history_search {
             return search.render_into(buf, chunks[3]);
+        }
+        // So has a dictation; the cursor stays where its text will go.
+        if let Some(current) = &self.dictation {
+            dictation::render_into(current, buf, chunks[3]);
+            return cursor;
         }
         self.render_status_into(buf, chunks[3]);
         cursor
@@ -201,24 +226,46 @@ impl App {
         let caret = Span::styled("› ", Style::default().fg(theme::brand()));
         let ink = Style::default().fg(theme::ink());
         let found = self.history_match();
+        let preview = if found.is_none() {
+            self.dictation_preview_composer()
+        } else {
+            None
+        };
+        let label_style = Style::default().fg(theme::muted());
+        let preview_style = Style::default()
+            .fg(theme::muted())
+            .add_modifier(Modifier::ITALIC);
         // The parts that read apart from the typed text: a match's hit, or
-        // the draft's paste labels, which show as chips.
-        let (composer, marks, mark) = match &found {
-            Some((entry, hit)) => (
+        // the draft's paste labels (chips) and live dictation preview.
+        let (composer, marks) = match (&found, &preview) {
+            (Some((entry, hit)), _) => (
                 entry,
-                vec![hit.clone()],
-                ink.add_modifier(Modifier::UNDERLINED),
+                vec![(hit.clone(), ink.add_modifier(Modifier::UNDERLINED))],
             ),
-            None => (
+            (None, Some((entry, range))) => {
+                let mut marks: Vec<(Range<usize>, Style)> = entry
+                    .label_ranges()
+                    .into_iter()
+                    .map(|r| (r, label_style))
+                    .collect();
+                marks.push((range.clone(), preview_style));
+                marks.sort_by_key(|(r, _)| r.start);
+                (entry, marks)
+            }
+            (None, None) => (
                 &self.composer,
-                self.composer.label_ranges(),
-                Style::default().fg(theme::muted()),
+                self.composer
+                    .label_ranges()
+                    .into_iter()
+                    .map(|r| (r, label_style))
+                    .collect(),
             ),
         };
         if composer.is_empty() {
             // The longest hint that fits beside the caret. Enter sends
-            // nothing during a history search, so none of them holds there.
-            let hint = if self.history_search.is_some() {
+            // nothing during a history search or a dictation, so none of them
+            // holds there.
+            let hint = if self.history_search.is_some() || self.dictation.is_some() {
                 ""
             } else if self.exit_armed {
                 "ctrl+c again to quit"
@@ -253,7 +300,7 @@ impl App {
             .min(cursor_row)
             .max((cursor_row + 1).saturating_sub(visible))
             .min(rows.len().saturating_sub(visible));
-        if found.is_none() {
+        if found.is_none() && preview.is_none() {
             self.composer_top = top;
         }
 
@@ -268,13 +315,13 @@ impl App {
                 let row = &rows[i];
                 let mut spans = vec![lead];
                 let mut at = row.start;
-                for part in marks
+                for (part, style) in marks
                     .iter()
-                    .filter(|m| m.start < row.end && row.start < m.end)
+                    .filter(|(m, _)| m.start < row.end && row.start < m.end)
                 {
                     let (start, end) = (part.start.max(at), part.end.min(row.end));
                     spans.push(Span::styled(&composer.text[at..start], ink));
-                    spans.push(Span::styled(&composer.text[start..end], mark));
+                    spans.push(Span::styled(&composer.text[start..end], *style));
                     at = end;
                 }
                 spans.push(Span::styled(&composer.text[at..row.end], ink));

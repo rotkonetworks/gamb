@@ -62,6 +62,7 @@ impl App {
                     if let Some(block) = block {
                         self.commit(Block::Assistant(block));
                     }
+                    self.speak_delta(&delta);
                 }
             }
             EventMsg::AgentMessage { text, .. } => {
@@ -82,6 +83,7 @@ impl App {
                 if let Some(remainder) = remainder {
                     self.commit(Block::Assistant(remainder));
                 }
+                self.speak_finish();
             }
             EventMsg::ReasoningSummaryDelta { .. } => {
                 if let Some(t) = self.op.turn_mut() {
@@ -118,8 +120,14 @@ impl App {
             }
             // Names are persisted in the shared index; the picker reads them when opened.
             EventMsg::TitleUpdated { .. } => {}
-            EventMsg::TurnComplete if matches_active => self.finish(Finish::Complete),
-            EventMsg::TurnAborted if matches_active => self.finish(Finish::Aborted),
+            EventMsg::TurnComplete if matches_active => {
+                self.speak_finish();
+                self.finish(Finish::Complete);
+            }
+            EventMsg::TurnAborted if matches_active => {
+                self.stop_speaking();
+                self.finish(Finish::Aborted);
+            }
             EventMsg::Error {
                 message,
                 error_code,
@@ -135,6 +143,7 @@ impl App {
                 // stray rejection is a notice beside the one still running.
                 let note = error_note(&message, &error_code, &params);
                 if matches_active {
+                    self.stop_speaking();
                     self.finish(Finish::Error);
                     self.commit(Block::Stopped(note));
                 } else {

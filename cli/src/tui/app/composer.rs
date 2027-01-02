@@ -20,7 +20,7 @@ const UNDO_DEPTH: usize = 64;
 
 /// A paste longer than either limit goes in as a label instead of its text:
 /// ten lines already fill the composer.
-const PASTE_BLOCK_CHARS: usize = 1000;
+pub(super) const PASTE_BLOCK_CHARS: usize = 1000;
 const PASTE_BLOCK_LINES: usize = 10;
 
 /// Paste labels in a text as `(start, index into pastes)`, in text order.
@@ -191,6 +191,26 @@ impl Composer {
         self.text = text;
     }
 
+    /// A copy of the composer with `inserted` previewed at the cursor without
+    /// mutating the draft or cloning undo history. Returns the copy and the
+    /// inserted byte range.
+    pub(super) fn preview_clone(&self, inserted: &str) -> (Self, Range<usize>) {
+        let mut copy = Self {
+            text: self.text.clone(),
+            cursor: self.cursor,
+            undo: Vec::new(),
+            coalescing: false,
+            goal_col: None,
+            pastes: self.pastes.clone(),
+            labels: self.labels.clone(),
+            away: None,
+        };
+        let start = copy.cursor;
+        copy.splice(start..start, inserted);
+        copy.cursor = start + inserted.len();
+        (copy, start..start + inserted.len())
+    }
+
     /// Replace `range` of the text, keeping the labels where they are: one
     /// that starts inside the range goes with it, later ones shift.
     fn splice(&mut self, range: Range<usize>, with: &str) {
@@ -213,14 +233,20 @@ impl Composer {
         self.goal_col = None;
     }
 
+    /// Insert text as its own undo step, whatever its length.
+    pub fn insert_step(&mut self, text: &str) {
+        self.coalescing = false;
+        self.insert(text);
+        self.coalescing = false;
+    }
+
     /// Insert pasted text as its own undo step. A large paste goes in as a
     /// label that [`Composer::expanded`] turns back into the text.
     pub fn paste(&mut self, text: &str) {
         let lines = text.lines().count();
         let chars = text.chars().count();
-        self.coalescing = false;
         if chars <= PASTE_BLOCK_CHARS && lines <= PASTE_BLOCK_LINES {
-            self.insert(text);
+            self.insert_step(text);
         } else {
             let size = if lines > 1 {
                 format!("+{lines} lines")
@@ -229,12 +255,11 @@ impl Composer {
             };
             let label = format!("[Pasted text #{} {size}]", self.pastes.len() + 1);
             let at = self.cursor;
-            self.insert(&label);
+            self.insert_step(&label);
             self.labels.push((at, self.pastes.len()));
             self.labels.sort_unstable();
             self.pastes.push((label, text.to_string()));
         }
-        self.coalescing = false;
     }
 
     /// The text with every paste label replaced by what was pasted.
@@ -891,6 +916,28 @@ mod tests {
         assert_eq!(shown(&c), "|");
         // Nothing older to take back.
         assert!(!c.undo());
+    }
+
+    /// Unlike a paste, a step stays text however long it is.
+    #[test]
+    fn a_step_is_its_own_undo_step_and_never_a_label() {
+        let mut c = Composer::new();
+        for ch in "fix ".chars() {
+            c.insert(&ch.to_string());
+        }
+        let step = ["dictated"; PASTE_BLOCK_LINES + 2].join("\n");
+        c.insert_step(&step);
+        c.insert("!");
+        assert_eq!(c.text, format!("fix {step}!"));
+        assert_eq!(c.expanded(), c.text);
+        assert!(c.label_ranges().is_empty());
+
+        assert!(c.undo());
+        assert_eq!(c.text, format!("fix {step}"));
+        assert!(c.undo());
+        assert_eq!(shown(&c), "fix |");
+        assert!(c.undo());
+        assert_eq!(shown(&c), "|");
     }
 
     /// Esc-clearing is recoverable; submitting is not — it left through `Up`.
