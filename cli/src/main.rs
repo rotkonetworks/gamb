@@ -46,7 +46,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use sakanacode_core::client::DEFAULT_MODEL;
 use sakanacode_core::project_config::{global_config_path, load_runtime_section};
@@ -71,7 +71,10 @@ fn main() -> Result<()> {
 }
 
 async fn run(args: Cli) -> Result<()> {
-    providers::check()?;
+    let exec = args.prompt.is_some() || matches!(args.command, Some(Command::Exec { .. }));
+    let json_exec = exec && args.json;
+    let fail = |error| headless::fail(error, json_exec);
+    providers::check().map_err(fail)?;
 
     // Web search is on unless the flag or `[runtime.client] web_search =
     // false` in the user config turns it off.
@@ -167,7 +170,7 @@ async fn run(args: Cli) -> Result<()> {
         .as_ref()
         .map(|mr| mr.model.clone())
         .or_else(|| args.model.clone());
-    let (model, effort, model_named) = resolve_model_for(
+    let (model, effort, model_named, warning) = resolve_model_for(
         [
             flag_model,
             sakanacode_core::constants::envkey::var_fallback(
@@ -188,6 +191,12 @@ async fn run(args: Cli) -> Result<()> {
         default_model,
         Some(&effective_provider.id),
     );
+    if let Some(warning) = warning {
+        log::warn!("{warning}");
+        if !args.json {
+            let _ = writeln!(std::io::stderr(), "{warning}");
+        }
+    }
     let harness = match args.harness.as_deref() {
         Some(raw) => sakanacode_core::harness::HarnessProfile::parse(raw).ok_or_else(|| {
             anyhow::anyhow!("unknown harness `{raw}` (expected: gamb, pi, codex, claude, agy)")
@@ -207,15 +216,6 @@ async fn run(args: Cli) -> Result<()> {
         pool_quota_cooldown_secs: pool_cfg.quota_cooldown_secs,
     };
 
-    // `-C/--cwd`: the workspace subcommands report on (and, later, the
-    // directory the agent's tools run in). Defaults to the process cwd.
-    let cwd = args
-        .cwd
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    // Absolute, once: the sandbox changes root before it enters the folder,
-    // where a relative `-C project` would name `/project`.
-    let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
     let mode = args.sandbox_mode();
     let allow_network = !args.deny_network;
     let engine = args.engine.clone().or_else(|| {
@@ -229,6 +229,7 @@ async fn run(args: Cli) -> Result<()> {
         }),
         None => args.command,
     };
+    let cwd = working_dir(args.cwd.as_deref()).map_err(fail)?;
 
     match command {
         Some(Command::Exec { prompt }) => {
@@ -447,6 +448,29 @@ async fn run(args: Cli) -> Result<()> {
     }
 }
 
+/// The folder to work in: `-C DIR`, else the current one.
+///
+/// Fails when `DIR` is missing, is not a folder, or cannot be read.
+fn working_dir(dir: Option<&Path>) -> Result<PathBuf> {
+    // Absolute either way: the sandbox changes root before it enters the
+    // folder, where a relative `-C project` would name `/project`.
+    let Some(dir) = dir else {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        return Ok(std::path::absolute(&cwd).unwrap_or(cwd));
+    };
+    std::fs::read_dir(dir)
+        .and_then(|_| {
+            // On Windows `canonicalize` gives a `\\?\` path, and `cmd.exe`
+            // cannot start in one.
+            if cfg!(windows) {
+                std::path::absolute(dir)
+            } else {
+                dir.canonicalize()
+            }
+        })
+        .with_context(|| format!("cannot use folder {}", dir.display()))
+}
+
 /// The shared session index, opened only for a run that lists or records
 /// sessions. A store that will not open must not stop the run, but a name or
 /// listing kept only in memory should not pass for saved, so the fallback is
@@ -556,14 +580,16 @@ pub(crate) fn unnamed_model(saved: Option<&str>, listed: &[String]) -> String {
     unnamed_model_for(saved, listed, DEFAULT_MODEL)
 }
 
-/// Resolve model and effort for a specific provider and fallback default model.
+/// Resolve model, reasoning effort, whether the flag or environment named the
+/// model, and a warning when the chosen effort is not accepted, for a specific
+/// provider and fallback default model.
 fn resolve_model_for(
     model: [Option<String>; 3],
     effort: [Option<String>; 3],
     listed: &[String],
     default_model: &str,
     provider_id: Option<&str>,
-) -> (String, Option<String>, bool) {
+) -> (String, Option<String>, bool, Option<String>) {
     let [flag, env, saved] = model.map(|m| m.filter(|m| !m.trim().is_empty()));
     let named = flag.or(env);
     let model_named = named.is_some();
@@ -573,32 +599,33 @@ fn resolve_model_for(
         .unwrap_or_else(|| unnamed_model_for(None, listed, default_model));
     let offered = model_catalog::reasoning_efforts_for(provider_id, &model);
     let effort = effort.into_iter().flatten().find(|e| !e.trim().is_empty());
+    let mut warning = None;
     // An effort the model doesn't accept would fail every request, as a saved
     // pick can after switching providers; drop it for the model's first level.
     let effort = effort.filter(|effort| {
         let accepted = offered.contains(effort);
         if !accepted {
             let fallback = offered.first().map_or("none", String::as_str);
-            let _ = writeln!(
-                std::io::stderr(),
+            warning = Some(format!(
                 "gamb: {model} doesn't take reasoning effort {effort}; using {fallback}"
-            );
+            ));
         }
         accepted
     });
     // Always explicit: `None` only for a model that offers no efforts.
     let effort = effort.or_else(|| offered.first().cloned());
-    (model, effort, model_named)
+    (model, effort, model_named, warning)
 }
 
-/// The model, its reasoning effort, and whether the flag or the environment
-/// named the model, using `DEFAULT_MODEL` and the active provider.
+/// The model, its reasoning effort, whether the flag or the environment
+/// named the model, and a warning when the chosen effort is not accepted,
+/// using `DEFAULT_MODEL` and the active provider.
 #[cfg(test)]
 fn resolve_model(
     model: [Option<String>; 3],
     effort: [Option<String>; 3],
     listed: &[String],
-) -> (String, Option<String>, bool) {
+) -> (String, Option<String>, bool, Option<String>) {
     resolve_model_for(model, effort, listed, DEFAULT_MODEL, None)
 }
 
@@ -669,21 +696,27 @@ mod tests {
         let model = "fugu-ultra";
         let offered = sakanacode_core::model_catalog::reasoning_efforts(model);
         let (first, last) = (offered[0].as_str(), offered[offered.len() - 1].as_str());
-        let effort = |sources| resolve_model([some(model), None, None], sources, &[]).1;
+        let resolve = |sources| resolve_model([some(model), None, None], sources, &[]);
         assert_eq!(
-            effort([some(first), some(last), None]).as_deref(),
+            resolve([some(first), some(last), None]).1.as_deref(),
             Some(first)
         );
-        assert_eq!(effort([None, None, some(last)]).as_deref(), Some(last));
+        assert_eq!(resolve([None, None, some(last)]).1.as_deref(), Some(last));
         // No source names one: the model's first level, never an omitted field.
-        assert_eq!(effort([None, None, None]).as_deref(), Some(first));
+        assert_eq!(resolve([None, None, None]).1.as_deref(), Some(first));
         // Blanks are skipped like an unset source.
-        assert_eq!(effort([None, some(""), some(last)]).as_deref(), Some(last));
-        // One the model does not take falls back to the first level.
         assert_eq!(
-            effort([some("no-such-effort"), None, None]).as_deref(),
-            Some(first)
+            resolve([None, some(""), some(last)]).1.as_deref(),
+            Some(last)
         );
+        // One the model does not take falls back to the first level and warns.
+        let (_, effort, _, warning) = resolve([some("no-such-effort"), None, None]);
+        assert_eq!(effort.as_deref(), Some(first));
+        let warning = warning.expect("an unsupported effort warns");
+        assert!(warning.contains("no-such-effort"), "{warning}");
+        assert!(warning.contains(&format!("using {first}")), "{warning}");
+        // A supported effort is used silently.
+        assert_eq!(resolve([some(first), None, None]).3, None);
     }
 
     #[test]
